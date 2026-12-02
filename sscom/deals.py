@@ -51,6 +51,10 @@ FAST_MIN_KNOWN = 5
 FAST7_MIN = float(os.getenv("DEAL_FAST7_MIN", "0.5"))
 FAST_DAYS_MAX = float(os.getenv("DEAL_FAST_DAYS_MAX", "4"))
 SLOW_DAYS = 12
+# RAM: Edgars pērk arī, ja pārdošana ilgst >1 nedēļu (vecām ierīcēm vajag 16GB). Backtest 60 d:
+# 20 paziņojumi, 11 pazuda ≤3 d, 4 gāja >2 ned. (vecais ≤4 d noteikums — 0 paziņojumu)
+RAM_FAST7_MIN = float(os.getenv("DEAL_RAM_FAST7_MIN", "0.4"))
+RAM_DAYS_MAX = float(os.getenv("DEAL_RAM_DAYS_MAX", "14"))
 CLASS_MIN = {"fine": 5, "mid": 4, "broad": 4}
 CLASS_PERCENTILE = 0.4      # klase ir plašāka par modeli — vērtējam piesardzīgāk par mediānu
 BATTERY_COST = float(os.getenv("DEAL_BATTERY_COST", "25"))  # neoriģināla baterija LV ~22–30 €
@@ -420,13 +424,14 @@ class DealEngine:
         if facts["condition"] in ("broken", "for_parts"):
             return False
         g = guide_row(self.store, facts)
-        if not is_fast(g) or g.n < COMPS_MIN or l.price > g.buy_max or g.price_median - l.price < MIN_PROFIT:
+        if not flip_ok(g) or g.n < COMPS_MIN or l.price > g.buy_max or g.price_median - l.price < MIN_PROFIT:
             return False
         if deal is not None and deal.new_min and l.price > deal.new_min * MAX_NEW_RATIO:
             return False  # Edgara noteikums: ne dārgāk par pusi no jaunas cenas
         e = html.escape
         profit = g.price_median - l.price
-        lines = [f"⚡ <b>Ātrais flips: {l.price:.0f} € → tirgū ~{g.price_median:.0f} € "
+        head = "⚡ <b>Ātrais flips" if is_fast(g) else f"🧠 <b>RAM flips (~{g.days_to_sell:.0f} d)"
+        lines = [f"{head}: {l.price:.0f} € → tirgū ~{g.price_median:.0f} € "
                  f"(+{profit:.0f} €, {profit / l.price * 100:.0f}%)</b>",
                  f"<b>{e(l.title[:120])}</b>", e(g.guide_key)]
         if gen_line(facts):
@@ -671,6 +676,13 @@ def guide_row(store: db.Store, facts: Dict[str, Any]):
 def is_fast(g) -> bool:
     return (g is not None and (g.n_known or 0) >= FAST_MIN_KNOWN and (g.fast7 or 0) >= FAST7_MIN
             and g.days_to_sell is not None and g.days_to_sell <= FAST_DAYS_MAX)
+
+
+def flip_ok(g) -> bool:
+    """Ātrā aprite vai RAM grupa, kas pārdodas pieņemamā laikā (≤2 ned.)."""
+    return is_fast(g) or (g is not None and g.item_type == "ram" and (g.n_known or 0) >= FAST_MIN_KNOWN
+                          and (g.fast7 or 0) >= RAM_FAST7_MIN and g.days_to_sell is not None
+                          and g.days_to_sell <= RAM_DAYS_MAX)
 
 
 def speed_line(g) -> Optional[str]:
