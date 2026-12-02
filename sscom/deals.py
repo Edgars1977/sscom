@@ -232,7 +232,15 @@ class DealEngine:
         price = l.price
         broken = facts["condition"] in ("broken", "for_parts")
         from . import guide
-        family = guide.laptop_family(facts["model_key"].lower()) if facts["item_type"] == "laptop" else None
+        # salīdzinājumu grupa: portatīvajiem modeļu saime; detaļām ceļveža specifikācijas grupa
+        # ("RTX 3060 12GB", "DDR4 16GB (2×8GB)", "NVMe 1TB") — precīzais nosaukums ("samsung 8gb ddr4 3200")
+        # reti atkārtojas, un tad paliktu tikai GPT minējums
+        if facts["item_type"] == "laptop":
+            family = guide.laptop_family(facts["model_key"].lower())
+        elif facts["item_type"] in ("gpu", "ram", "storage", "cpu"):
+            family = guide.guide_key(facts, l.description or "")
+        else:
+            family = None
         comps = [] if broken else self.comparables(normalize_key(facts["model_key"]), l.ss_id, family)
         laptop = facts["item_type"] == "laptop"
         comps_label = None

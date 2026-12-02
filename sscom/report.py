@@ -56,7 +56,10 @@ def build(store: db.Store, days: int = 7) -> str:
     L = db.listings
     with store.engine.connect() as c:
         new = c.execute(select(L.c.category, func.count(), func.sum(L.c.is_dealer))
-                        .where(L.c.first_seen >= since).group_by(L.c.category)).all()
+                        .where(L.c.first_seen >= since, L.c.category.notin_(["manual", "vinted"]))
+                        .group_by(L.c.category)).all()
+        vinted = c.execute(select(L.c.title, L.c.margin, L.c.feedback)
+                           .where(L.c.first_seen >= since, L.c.status == "vinted")).all()
         sent = c.execute(select(L.c.matched_filter, func.count())
                          .where(L.c.notified_at >= since).group_by(L.c.matched_filter)).all()
         deals = c.execute(select(L.c.title, L.c.price, L.c.resale_est, L.c.partout_est, L.c.status,
@@ -122,6 +125,13 @@ def build(store: db.Store, days: int = 7) -> str:
             lines.append(f"  {d:.1f} d · {html.escape(k[:40])} ({len(v)}×) · {price}")
 
     lines.extend(gpu_section(gpus))
+
+    if vinted:
+        good = [v for v in vinted if (v.margin or -1) >= 0.2]
+        bought = [v for v in vinted if v.feedback == "bought"]
+        lines.append(f"\n🛍 <b>Vinted (tavi iesūtītie):</b> {len(vinted)} novērtēti · izdevīgi {len(good)} · nopirkti {len(bought)}")
+        for v in good[:5]:
+            lines.append(f"  +{v.margin * 100:.0f}% · {html.escape((v.title or '')[:50])}")
 
     if usage:
         cost = 0.0

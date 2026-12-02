@@ -22,7 +22,7 @@ from typing import Any, Dict, Optional
 from sqlalchemy import BigInteger, Column, DateTime, Integer, String, Table, select, update
 
 from . import config, db, dealer, guide, inventory, parser, telegram
-from .deals import CONDITION_LV, CONF_LV, MAX_NEW_RATIO, MIN_MARGIN, DealEngine, age_line, gen_line, hybrid_lines, shop_line
+from .deals import CONDITION_LV, CONF_LV, MAX_NEW_RATIO, MIN_MARGIN, MIN_PROFIT, DealEngine, age_line, gen_line, hybrid_lines, shop_line
 from .http import Client
 
 log = logging.getLogger(__name__)
@@ -37,6 +37,7 @@ tg_messages = Table(
 )
 
 SS_URL = re.compile(r"https?://(?:www\.|m\.)?ss\.(?:com|lv)(/msg/[^\s?#]+\.html)", re.I)
+VINTED_URL = re.compile(r"https?://(?:www\.)?vinted\.[a-z.]+/items/(\d+)(?:-([\w-]+))?", re.I)
 FB_URL = re.compile(r"facebook\.com|fb\.com|fb\.me", re.I)
 PRICE_RE = re.compile(r"(\d[\d\s.,]{0,7})\s*(?:€|eur|eiro)", re.I)
 
@@ -46,6 +47,7 @@ HELP = (
     "(„par cik kaulēties?” — pieņemšu, ka par pēdējo)\n"
     "• <b>Tirgus</b> — „cik maksā RTX 3060?”, „pa cik pārdot ThinkPad T480?”\n"
     "• <b>ss.com saite</b>, <b>ekrānuzņēmums</b> vai iekopēts sludinājums ar cenu — novērtēšu\n"
+    "• 🛍 <b>Vinted</b> ekrānuzņēmums — rēķinu ar nodevu un piegādi, saku, cik piedāvāt (atsevišķa bāze)\n"
     "• <b>Mērķa cena</b> — „paziņo, ja NVMe 1TB zem 50 €”\n"
     "• <b>Atskaite</b> — „kā gāja šonedēļ?”\n"
     "• ✅ <b>Nopirku</b> / 👎 <b>Neinteresē</b> pogas zem sludinājumiem\n"
@@ -60,6 +62,17 @@ MARKET_SYSTEM = (
     "detaļu vērtē ATSEVIŠĶI (videokarte ≠ portatīvais ar to). Ja datu maz vai nav — saki godīgi un "
     "iesaki precīzāku vaicājumu. Bez Markdown virsrakstiem; treknrakstu drīkst ar **."
 )
+# Vinted pircēja aizsardzības nodeva: 0,70 € + 5 % (34,17 → 36,58 €; 20,00 → 21,70 €)
+VINTED_FEE_FIXED, VINTED_FEE_PCT = 0.70, 0.05
+# piegāde pakomāts→pakomāts (Latvijas Pasts / DPD, 2026): XS ~1,7–2,5, S ~2,1–3, M ~2,9–4, L ~3,8–5
+VINTED_SHIPPING = {"ram": 2.0, "storage": 2.0, "cpu": 2.0, "cooler": 2.5, "gpu": 2.5, "motherboard": 2.5,
+                   "psu": 3.0, "laptop": 3.5, "monitor": 5.0, "case": 5.0, "desktop": 5.0, "bundle": 5.0}
+
+
+def vinted_fee(price: float) -> float:
+    return round(VINTED_FEE_FIXED + price * VINTED_FEE_PCT, 2)
+
+
 CATEGORY_LV = {"noutbooks": "portatīvais", "pc": "dators", "completing-pc": "detaļa"}
 BACKLOG_MINUTES = 30  # pēc restarta apstrādājam ziņas, kas atnākušas pēdējās N minūtēs
 
@@ -124,15 +137,23 @@ class TgBot:
                 log.exception("Telegram getUpdates kļūda")
                 time.sleep(10)
 
+    @staticmethod
+    def _is_owner(chat: Dict[str, Any]) -> bool:
+        ok = str(chat.get("id", "")).strip() == str(config.TELEGRAM_CHAT_ID).strip()
+        if not ok:  # svešiniekiem — klusums, bet žurnālā redzams (lai kļūda nekad vairs nav neredzama)
+            log.warning("Telegram: ziņa no cita čata %s — ignorēju", chat.get("id"))
+        return ok
+
     def handle(self, u: Dict[str, Any]) -> None:
         if "callback_query" in u:
             cq = u["callback_query"]
-            if str(cq.get("message", {}).get("chat", {}).get("id")) != str(config.TELEGRAM_CHAT_ID):
+            if not self._is_owner(cq.get("message", {}).get("chat", {})):
                 return
             return self.on_button(cq)
         m = u.get("message") or {}
-        if str(m.get("chat", {}).get("id")) != str(config.TELEGRAM_CHAT_ID):
-            return  # svešiniekiem — klusums
+        if not self._is_owner(m.get("chat", {})):
+            return
+        log.info("Telegram ziņa: %s", "foto" if m.get("photo") else (m.get("text") or m.get("caption") or "?")[:60])
         text = (m.get("text") or m.get("caption") or "").strip()
         mid = m["message_id"]
         telegram.typing()
@@ -152,6 +173,19 @@ class TgBot:
                 return self.answer(ref["ss_id"], text, mid)
         if m.get("photo"):
             return self.review_screenshot(m["photo"][-1]["file_id"], text, mid)
+        doc = m.get("document") or {}
+        if (doc.get("mime_type") or "").startswith("image/"):  # attēls nosūtīts kā fails
+            return self.review_screenshot(doc["file_id"], text, mid, mime=doc["mime_type"])
+        vlink = VINTED_URL.search(text)
+        if vlink:
+            price = PRICE_RE.search(text)
+            if not price:
+                telegram.send_text("Vinted lapu atvērt nevaru (tā aizsargāta pret botiem). Atsūti <b>ekrānuzņēmumu</b> "
+                                   "(vari pielikt saiti kā parakstu) vai uzraksti cenu, piem. „… 34 €”.", reply_to=mid)
+                return
+            title = (vlink.group(2) or "").replace("-", " ") or text
+            return self.review_vinted(title, text, parser.parse_price(price.group(0).replace("eur", "€")), None,
+                                      vlink.group(0), vlink.group(1), mid)
         link = SS_URL.search(text)
         if link:
             return self.review_link("https://www.ss.com" + link.group(1), mid)
@@ -234,6 +268,11 @@ class TgBot:
         if intent == "market_question" and query:
             return self.market_answer(query, text, mid)
         if intent == "evaluate_listing":
+            if "vinted" in text.lower():
+                p = price or (parser.parse_price(PRICE_RE.search(text).group(0).replace("eur", "€"))
+                              if PRICE_RE.search(text) else None)
+                if p:
+                    return self.review_vinted(text.splitlines()[0][:120], text, float(p), None, None, None, mid)
             return self.review_text(text, price, mid)
         if intent == "set_target" and query:
             return self.set_target_from_text(query, price, mid)
@@ -421,18 +460,90 @@ class TgBot:
             facts = None
         self._review(l, facts, reply_to)
 
-    def review_screenshot(self, file_id: str, caption: str, reply_to: int) -> None:
+    def review_screenshot(self, file_id: str, caption: str, reply_to: int, mime: str = "image/jpeg") -> None:
         img = telegram.download_file(file_id)
         if not img:
             telegram.send_text("Neizdevās lejupielādēt attēlu.", reply_to=reply_to)
             return
-        data = self.deals.ai.read_screenshot(img)
+        data = self.deals.ai.read_screenshot(img, mime=mime)
         if not data or not data.get("is_listing"):
             telegram.send_text("Attēlā neatpazinu sludinājumu. Pamēģini ekrānuzņēmumu, kur redzams nosaukums un cena.",
                                reply_to=reply_to)
             return
         text = f"{data['title']}\n{data['text']}\n{caption}"
+        vlink = VINTED_URL.search(caption or "")
+        if data.get("platform") == "vinted" or vlink or "vinted" in (caption or "").lower():
+            if not data.get("price_eur"):
+                telegram.send_text("Neredzu cenu ekrānuzņēmumā — uzraksti to, piem. „34 €”.", reply_to=reply_to)
+                return
+            return self.review_vinted(data["title"], text, float(data["price_eur"]), data.get("price_with_fee_eur"),
+                                      vlink.group(0) if vlink else None, vlink.group(1) if vlink else None, reply_to)
         self.review_text(text, data.get("price_eur"), reply_to, title=data["title"], city=data.get("location"))
+
+    # ---------------------------------------------------------- Vinted (atsevišķa bāze)
+
+    def review_vinted(self, title: str, text: str, price: float, price_with_fee: Optional[float],
+                      url: Optional[str], item_id: Optional[str], reply_to: int) -> None:
+        """🛍 Vinted: pilnās izmaksas (cena + pircēja nodeva + piegāde) pret ss.com tirgu.
+        Glabājas ar status="vinted" — nepiedalās ss.com statistikā, ML un ceļvedī."""
+        e = html.escape
+        fee = round(price_with_fee - price, 2) if price_with_fee and price_with_fee > price else vinted_fee(price)
+        ss_id = f"v{item_id or reply_to}"
+        L = db.listings
+        with self.store.engine.connect() as c:
+            known = c.execute(select(L).where(L.c.ss_id == ss_id)).first()
+        l = parser.Listing(ss_id=ss_id, category="vinted", url=url or f"vinted:{reply_to}",
+                           title=title[:200], description=text[:3000], price=float(price), city=None,
+                           params={"Platforma": "Vinted"})
+        if known is None:
+            self.store.insert_listing(l, status="vinted")
+        facts = self.deals.analyse(l, force=True)
+        if not facts:
+            telegram.send_text("Neizdevās izanalizēt sludinājumu.", reply_to=reply_to)
+            return
+        ship = VINTED_SHIPPING.get(facts["item_type"], 3.0)
+        cost = round(price + fee + ship, 2)
+        with self.store.engine.begin() as c:
+            c.execute(update(L).where(L.c.ss_id == ss_id).values(params_json=json.dumps(
+                {"Platforma": "Vinted", "Vinted cena": price, "nodeva": fee, "piegāde": ship, "kopā": cost},
+                ensure_ascii=False)))
+        l.price = cost  # vērtējam pret pilnajām izmaksām
+        deal = self.deals.evaluate(l, facts)
+        specs = [facts.get("model_key") or "", facts.get("cpu") or "",
+                 f"{facts['ram_gb']} GB RAM" if facts.get("ram_gb") else "",
+                 f"{facts['storage_gb']} GB" if facts.get("storage_gb") else "",
+                 CONDITION_LV.get(facts["condition"], facts["condition"])]
+        lines = [f"🛍 <b>Vinted</b> · {price:.2f} € + nodeva {fee:.2f} € + piegāde ~{ship:.2f} € = <b>{cost:.2f} €</b>",
+                 f"<b>{e(title[:120])}</b>", e(" · ".join(x for x in specs if x))]
+        if gen_line(facts):
+            lines.append(gen_line(facts))
+        if deal is not None:
+            if deal.comps:
+                lines.append("📊 ss.com " + e(f"{len(deal.comps)} līdzīgi: {min(deal.comps):.0f}–{max(deal.comps):.0f} €")
+                             + (f" · jauns LV no {deal.new_min:.0f} €" if deal.new_min else ""))
+            if deal.speed:
+                lines.append(deal.speed)
+            lines.extend(hybrid_lines(deal))
+            good = "💰 <b>izdevīgi</b>" if deal.is_good else "📉 nav izdevīgi"
+            lines.append(f"{good}: ss.com pārdot ~{deal.resale:.0f} € ({deal.profit:+.0f} €, {deal.margin * 100:+.0f}%)"
+                         f" · pārliecība: {CONF_LV.get(deal.confidence, deal.confidence)}")
+            # cik var piedāvāt pārdevējam, lai paliek Edgara ≥20% un ≥15 €
+            max_cost = min(deal.resale / (1 + MIN_MARGIN), deal.resale - MIN_PROFIT)
+            offer = (max_cost - ship - VINTED_FEE_FIXED) / (1 + VINTED_FEE_PCT)
+            if offer >= max(5, price * 0.4):
+                lines.append(f"🤝 Piedāvā pārdevējam ≤ <b>{offer:.0f} €</b> (tad kopā ~{max_cost:.0f} €, "
+                             "paliek ≥20% un ≥15 €)")
+            else:
+                lines.append("🤝 Peļņai vietas praktiski nav" +
+                             (f" (būtu jāpērk ≤ {offer:.0f} €)" if offer >= 1 else ""))
+            if deal.verdict:
+                lines.append("🤖 " + e(deal.verdict[:300]))
+        if facts.get("defects"):
+            lines.append("⚠️ " + e(facts["defects"][:150]))
+        if url:
+            lines.append(f'<a href="{e(url)}">Atvērt Vinted</a>')
+        lines.append("<i>💬 Atbildi uz šo ziņu ar jautājumu vai labojumu · ✅ ja nopirki</i>")
+        telegram.send_listing(l, "", text="\n".join(lines), reply_to=reply_to)
 
     def review_text(self, text: str, price: Optional[float], reply_to: int,
                     title: Optional[str] = None, city: Optional[str] = None) -> None:
@@ -522,7 +633,10 @@ class TgBot:
             draft = inventory.prefill_from_listing(self.store, r.url) if r.url.startswith("http") else None
             items = (draft or {}).get("items") or [{"name": (r.model_key or r.title or "?")[:200],
                                                     "item_type": r.item_type, "guide_key": r.guide_key}]
-            pid = inventory.add_purchase(self.store, title=(r.title or "?")[:200], total_price=r.price or 0,
+            paid = r.price or 0
+            if r.category == "vinted":  # Vinted: cena + nodeva + piegāde
+                paid = json.loads(r.params_json or "{}").get("kopā", paid)
+            pid = inventory.add_purchase(self.store, title=(r.title or "?")[:200], total_price=paid,
                                          items=items, source_url=r.url if r.url.startswith("http") else None,
                                          ss_id=ss_id if r.url.startswith("http") else None)
             with self.store.engine.begin() as c:
@@ -533,7 +647,7 @@ class TgBot:
             except Exception:
                 log.exception("Pirkuma novērtēšana neizdevās")
             telegram.send_text(
-                f"✅ Pievienots pirkumiem: <b>{html.escape((r.title or '')[:80])}</b> par {r.price or 0:.0f} € "
+                f"✅ Pievienots pirkumiem: <b>{html.escape((r.title or '')[:80])}</b> par {paid:.0f} € "
                 f"({len(items)} {'detaļa' if len(items) == 1 else 'detaļas'}, tirgus cenas novērtētas).\n"
                 "Ja samaksāji citu summu — <b>atbildi uz šo ziņu ar summu</b>, piem. <code>210</code>.",
                 reply_to=cq.get("message", {}).get("message_id"), kind="purchase", ref=pid)

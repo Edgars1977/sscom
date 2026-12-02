@@ -293,11 +293,18 @@ class AI:
         schema = {"type": "object", "additionalProperties": False,
                   "properties": {"is_listing": {"type": "boolean"}, "title": {"type": "string"},
                                  "price_eur": {"type": ["number", "null"]}, "location": {"type": ["string", "null"]},
-                                 "text": {"type": "string", "description": "all visible listing text: specs, description"}},
-                  "required": ["is_listing", "title", "price_eur", "location", "text"]}
+                                 "text": {"type": "string", "description": "all visible listing text: specs, description, "
+                                          "condition label, brand, and any readable text on product labels/stickers"},
+                                 "platform": {"type": "string", "enum": ["vinted", "facebook", "ss", "other"]},
+                                 "price_with_fee_eur": {"type": ["number", "null"], "description":
+                                                        "Vinted: the price incl. buyer protection ('ar Vinted nodevu')"}},
+                  "required": ["is_listing", "title", "price_eur", "location", "text", "platform", "price_with_fee_eur"]}
         return self._call(MODEL_SMART, "screenshot",
                           "Read this screenshot of a second-hand marketplace listing (computer hardware). "
-                          "Transcribe title, price in EUR, location and all visible description/spec text.",
+                          "Transcribe title, the item price in EUR, location and all visible description/spec text, "
+                          "including model numbers printed on the product labels in the photo. "
+                          "Vinted shows two prices: the item price and a larger one 'ar Vinted nodevu' (with buyer fee) — "
+                          "price_eur = the item price, price_with_fee_eur = the larger one.",
                           [{"type": "text", "text": "Listing screenshot:"},
                            {"type": "image_url", "image_url": {"url": url}}], schema)
 

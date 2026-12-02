@@ -42,8 +42,10 @@ BACKOFF_BASE = float(os.getenv("BACKOFF_BASE", "30"))
 BACKOFF_MAX = float(os.getenv("BACKOFF_MAX", "1800"))
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///sscom.db").strip()
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+# .strip(): Railway mainīgajos mēdz palikt atstarpe/jauna rinda — sūtīšana strādā, bet čata ID
+# salīdzināšana ienākošajām ziņām neizdodas un bots klusē (tā bija 2026-11/12)
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
 # Grafiks (Rīgas laiks). Naktī pilnībā izslēgts.
 TIMEZONE = os.getenv("TIMEZONE", "Europe/Riga")
