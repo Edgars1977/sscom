@@ -27,7 +27,7 @@ on_sent: Optional[Callable[[int, Optional[str], str, Optional[int]], None]] = No
 last_error: Optional[str] = None
 
 
-def _call(method: str, timeout: float = 30, with_chat: bool = True, **data) -> Optional[Any]:
+def _call(method: str, http_timeout: float = 30, with_chat: bool = True, **data) -> Optional[Any]:
     global last_error
     if not config.TELEGRAM_BOT_TOKEN or (with_chat and not config.TELEGRAM_CHAT_ID):
         log.warning("Telegram nav konfigurēts (TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID)")
@@ -36,7 +36,7 @@ def _call(method: str, timeout: float = 30, with_chat: bool = True, **data) -> O
     if with_chat:
         payload.setdefault("chat_id", config.TELEGRAM_CHAT_ID)
     try:
-        r = httpx.post(API.format(token=config.TELEGRAM_BOT_TOKEN, method=method), data=payload, timeout=timeout)
+        r = httpx.post(API.format(token=config.TELEGRAM_BOT_TOKEN, method=method), data=payload, timeout=http_timeout)
         body = r.json()
         if r.status_code != 200 or not body.get("ok"):
             log.warning("Telegram %s: %s %s", method, r.status_code, r.text[:200])
@@ -117,7 +117,7 @@ def get_updates(offset: Optional[int], timeout: int = 30) -> List[Dict[str, Any]
     data = {"timeout": timeout, "allowed_updates": json.dumps(["message", "callback_query"])}
     if offset is not None:
         data["offset"] = offset
-    res = _call("getUpdates", timeout=timeout + 10, with_chat=False, **data)
+    res = _call("getUpdates", http_timeout=timeout + 10, with_chat=False, **data)
     return res if isinstance(res, list) else []
 
 
