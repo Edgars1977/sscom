@@ -19,7 +19,7 @@ import time
 from datetime import timedelta
 from typing import Any, Dict, Optional
 
-from sqlalchemy import BigInteger, Column, DateTime, Integer, String, Table, select, update
+from sqlalchemy import BigInteger, Column, DateTime, Integer, String, Table, Text, delete, select, update
 
 from . import config, db, dealer, guide, inventory, parser, telegram
 from .deals import CONDITION_LV, CONF_LV, MAX_NEW_RATIO, MIN_MARGIN, MIN_PROFIT, DealEngine, age_line, gen_line, hybrid_lines, shop_line
@@ -35,6 +35,16 @@ tg_messages = Table(
     Column("ref", Integer),              # purchase id
     Column("sent_at", DateTime),
 )
+
+# Diagnostika: bots pats raksta savu stāvokli (Claude var lasīt ar read-only lomu; Railway žurnālu nav)
+bot_status = Table(
+    "bot_status", db.metadata,
+    Column("key", String(40), primary_key=True),
+    Column("value", Text),
+    Column("updated_at", DateTime),
+)
+WATCHDOG_SECONDS = 60
+STUCK_SECONDS = 180       # getUpdates long-poll ir 30 s — ja >3 min nav cikla, pavediens ir iesprūdis
 
 SS_URL = re.compile(r"https?://(?:www\.|m\.)?ss\.(?:com|lv)(/msg/[^\s?#]+\.html)", re.I)
 VINTED_URL = re.compile(r"https?://(?:www\.)?vinted\.[a-z.]+/items/(\d+)(?:-([\w-]+))?", re.I)
@@ -91,6 +101,9 @@ class TgBot:
         self.store = store
         self.deals = deals
         self.client = Client(delay_min=1, delay_max=2)  # atsevišķs no skrāpja klienta
+        self.beat = time.time()
+        self.gen = 0
+        self.stage = "start"
 
     # ---------------------------------------------------------- infrastruktūra
 
@@ -109,10 +122,56 @@ class TgBot:
         if not config.TELEGRAM_BOT_TOKEN:
             return
         self.install()
-        threading.Thread(target=self.run, daemon=True, name="tgbot").start()
+        cid = config.TELEGRAM_CHAT_ID
+        self.status("config", f"chat_id len={len(cid)} digits={cid.lstrip('-').isdigit()} "
+                              f"token_len={len(config.TELEGRAM_BOT_TOKEN)}")
+        self._spawn()
+        threading.Thread(target=self.watchdog, daemon=True, name="tgbot-watchdog").start()
         log.info("Telegram saruna ieslēgta")
 
-    def run(self) -> None:
+    def _spawn(self) -> None:
+        self.gen += 1
+        self.beat = time.time()
+        g = self.gen
+        threading.Thread(target=self._run_safe, args=(g,), daemon=True, name=f"tgbot-{g}").start()
+        self.status("started", f"gen {g}")
+
+    def _run_safe(self, gen: int) -> None:
+        try:
+            self.run(gen)
+        except BaseException:
+            import traceback
+            self.status("crash", traceback.format_exc()[-1500:])
+            log.exception("Telegram pavediens nomira")
+
+    def status(self, key: str, value: str) -> None:
+        try:
+            with self.store.engine.begin() as c:
+                c.execute(delete(bot_status).where(bot_status.c.key == key))
+                c.execute(bot_status.insert().values(key=key, value=value[:4000], updated_at=db.now()))
+        except Exception as e:
+            log.warning("bot_status: %s", e)
+
+    def watchdog(self) -> None:
+        """Ik minūti: sirdspuksts DB; ja ziņu cikls iesprūdis — steks DB un jauns pavediens."""
+        import sys
+        import traceback
+        while True:
+            time.sleep(WATCHDOG_SECONDS)
+            age = time.time() - self.beat
+            self.status("heartbeat", f"gen {self.gen} stage={self.stage} beat_age={age:.0f}s "
+                                     f"last_tg_error={telegram.last_error}")
+            if age > STUCK_SECONDS:
+                frames = sys._current_frames()
+                stacks = []
+                for t in threading.enumerate():
+                    if t.name.startswith("tgbot-") and t.name != "tgbot-watchdog" and t.ident in frames:
+                        stacks.append(t.name + ":\n" + "".join(traceback.format_stack(frames[t.ident])[-12:]))
+                self.status("stuck", f"stage={self.stage} age={age:.0f}s\n" + "\n".join(stacks))
+                log.error("Telegram cikls iesprūdis (%s, %.0f s) — palaižu no jauna", self.stage, age)
+                self._spawn()
+
+    def run(self, gen: int = 1) -> None:
         # Startā: ziņas, kas atnākušas restarta (deploy) laikā, apstrādājam; senākas izlaižam
         pending = telegram.get_updates(None, timeout=0)
         offset = pending[-1]["update_id"] + 1 if pending else None
@@ -125,10 +184,16 @@ class TgBot:
                     self.handle(u)
                 except Exception:
                     log.exception("Telegram ziņas apstrāde neizdevās")
-        while True:
+        while gen == self.gen:
+            self.beat = time.time()
+            self.stage = "getUpdates"
             try:
                 for u in telegram.get_updates(offset):
                     offset = u["update_id"] + 1
+                    self.beat = time.time()
+                    self.stage = f"handle {u['update_id']}"
+                    self.status("last_update", f"{u['update_id']} keys={sorted(u)} "
+                                               f"chat={(u.get('message') or {}).get('chat', {}).get('id')}")
                     try:
                         self.handle(u)
                     except Exception:

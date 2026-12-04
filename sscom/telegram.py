@@ -23,9 +23,12 @@ CAPTION_LIMIT = 1024
 
 # tgbot.py iestata: (message_id, ss_id, kind, ref) -> None
 on_sent: Optional[Callable[[int, Optional[str], str, Optional[int]], None]] = None
+# pēdējā API kļūda (diagnostikai — tgbot sargs to ieraksta bot_status tabulā)
+last_error: Optional[str] = None
 
 
 def _call(method: str, timeout: float = 30, with_chat: bool = True, **data) -> Optional[Any]:
+    global last_error
     if not config.TELEGRAM_BOT_TOKEN or (with_chat and not config.TELEGRAM_CHAT_ID):
         log.warning("Telegram nav konfigurēts (TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID)")
         return None
@@ -37,10 +40,12 @@ def _call(method: str, timeout: float = 30, with_chat: bool = True, **data) -> O
         body = r.json()
         if r.status_code != 200 or not body.get("ok"):
             log.warning("Telegram %s: %s %s", method, r.status_code, r.text[:200])
+            last_error = f"{method}: {r.status_code} {r.text[:200]}"
             return None
         return body.get("result", True)
     except (httpx.HTTPError, ValueError) as e:
         log.warning("Telegram %s neizdevās: %s", method, e)
+        last_error = f"{method}: {type(e).__name__} {e}"[:300]
         return None
 
 
