@@ -123,7 +123,8 @@ INTENT_SCHEMA = {
     "type": "object", "additionalProperties": False,
     "properties": {
         "intent": {"type": "string", "enum": ["listing_question", "market_question", "evaluate_listing",
-                                              "set_target", "weekly_report", "correction", "help", "other"]},
+                                              "set_target", "weekly_report", "correction", "record_purchase",
+                                              "help", "other"]},
         "query": {"type": "string"},
         "price": {"type": ["number", "null"]},
         "reply_lv": {"type": "string"},
@@ -273,6 +274,9 @@ class AI:
                           "- correction: he says the listing's data is wrong or gives the real specs/condition "
                           "('patiesībā 256 ssd', 'ekrāns mazāks', 'nav 512 bet 256', 'baterija beigta', "
                           "'tas ir dash f15') — only when replying to a listing\n"
+                          "- record_purchase: he says he BOUGHT something and gives what he paid ('nopirku toshiba "
+                          "xg5 512gb nvme par 42,50', 'paņēmu rtx 3060 par 180', 'ieraksti pirkumu: ...') — query = the "
+                          "item as bought, with brand/model/capacity (e.g. 'Toshiba XG5 NVMe 512GB'), price = total paid\n"
                           "- help: asks what the bot can do\n"
                           "- other: greeting, unclear, unrelated\n"
                           "query: short product/category search phrase in English-ish tokens as on ss.com "

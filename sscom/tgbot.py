@@ -50,6 +50,7 @@ HELP = (
     "• 🛍 <b>Vinted</b> ekrānuzņēmums — rēķinu ar nodevu un piegādi, saku, cik piedāvāt (atsevišķa bāze)\n"
     "• <b>Mērķa cena</b> — „paziņo, ja NVMe 1TB zem 50 €”\n"
     "• <b>Atskaite</b> — „kā gāja šonedēļ?”\n"
+    "• <b>Pirkums</b> — „nopirku Toshiba NVMe 512GB par 42,50”\n"
     "• ✅ <b>Nopirku</b> / 👎 <b>Neinteresē</b> pogas zem sludinājumiem\n"
 )
 
@@ -276,6 +277,12 @@ class TgBot:
             return self.review_text(text, price, mid)
         if intent == "set_target" and query:
             return self.set_target_from_text(query, price, mid)
+        if intent == "record_purchase":
+            if not query or not price:
+                telegram.send_text("Lai ierakstītu pirkumu, vajag preci un summu, piem. "
+                                   "„nopirku Toshiba NVMe 512GB par 42,50”.", reply_to=mid)
+                return
+            return self.record_purchase(query, float(price), text, mid)
         if intent == "weekly_report":
             from . import report
             telegram.send_text(report.build(self.store, 7), reply_to=mid)
@@ -653,6 +660,26 @@ class TgBot:
                 reply_to=cq.get("message", {}).get("message_id"), kind="purchase", ref=pid)
             return
         telegram.answer_callback(cq["id"])
+
+    def record_purchase(self, name: str, price: float, text: str, mid: int) -> None:
+        """Pirkums no brīva teksta (ne no paziņojuma) — piem. Vinted, FB, veikalā."""
+        t = inventory.infer_type(name)
+        pid = inventory.add_purchase(self.store, title=name[:200], total_price=price,
+                                     items=[{"name": name, "item_type": t, "guide_key": inventory.item_key(name, t)}],
+                                     note=text[:300])
+        try:
+            inventory.appraise(self.store, pid, self.deals.ai)
+        except Exception:
+            log.exception("Pirkuma novērtēšana neizdevās")
+        with self.store.engine.connect() as c:
+            it = c.execute(select(inventory.purchase_items).where(
+                inventory.purchase_items.c.purchase_id == pid)).first()
+        mv = getattr(it, "market_value", None) or getattr(it, "est_value", None)
+        telegram.send_text(
+            f"✅ Pievienots pirkumiem: <b>{html.escape(name[:80])}</b> par {price:.2f} €"
+            + (f" · tirgū ~{mv:.0f} €" if mv else "") + ".\n"
+            "Ja summa nepareiza — <b>atbildi uz šo ziņu ar summu</b>, piem. <code>40</code>.",
+            reply_to=mid, kind="purchase", ref=pid)
 
     def set_purchase_price(self, purchase_id: int, price: float, reply_to: int) -> None:
         inventory.update_purchase(self.store, purchase_id, total_price=price)
