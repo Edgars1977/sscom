@@ -209,6 +209,35 @@ class AI:
                           "cpu_generation and ram_type: fill those from your own knowledge of the model/CPU.",
                           text, EXTRACT_SCHEMA)
 
+    def extract_from_photos(self, category: str, subcategory: Optional[str], title: str, description: str,
+                            params: Dict[str, str], price: Optional[float], city: Optional[str],
+                            images: List[Tuple[bytes, str]]) -> Optional[Dict[str, Any]]:
+        """Sludinājums ar tukšu aprakstu ("viss strādā", "gribu tikt vaļā") — fakti no bildēm:
+        uzlīmes, modeļa nosaukumi, sērijas numuri, redzamās detaļas (GPU, CPU dzesētājs, monitors)."""
+        import base64
+        schema = json.loads(json.dumps(EXTRACT_SCHEMA))
+        schema["properties"]["photo_findings"] = {
+            "type": "string", "description": "Latvian, 1 short line: what the photos show that matters for value "
+            "(model, stickers, visible parts, extras like monitor), e.g. 'HP Pro 3xxx MT (2011, AMD) + Samsung 19\" monitors'"}
+        schema["required"].append("photo_findings")
+        text = (f"ss.com category: {category}{'/' + subcategory if subcategory else ''}\n"
+                f"Price: {price} EUR\nLocation: {city or '?'}\n"
+                f"Parameters: {json.dumps(params, ensure_ascii=False)}\nText:\n{(description or title)[:1500]}")
+        content: List[Dict[str, Any]] = [{"type": "text", "text": text}]
+        for data, mime in images:
+            content.append({"type": "image_url", "image_url": {
+                "url": f"data:{mime};base64,{base64.b64encode(data).decode()}", "detail": "high"}})
+        return self._call(MODEL_SMART, "photos",
+                          "You analyse a Latvian/Russian computer-hardware classified ad for a reseller. The seller's "
+                          "text says almost nothing (ss.com parameters are often filled with junk like '1' — ignore "
+                          "those), so the PHOTOS are the main source. Read every sticker, label, logo, serial/product "
+                          "number and screen text; identify brand, model line and visible components (GPU in a slot, "
+                          "CPU cooler, RAM, monitor size, extras). Serial numbers often encode the year (HP 'CZC1115' = "
+                          "2011). Identify the model from its look only when you are fairly sure; otherwise use a "
+                          "generic model_key such as 'hp pro desktop 2011 amd'. Never invent exact specs you cannot "
+                          "see; fill release_year, cpu_generation and ram_type from your knowledge of the model.",
+                          content, schema)
+
     # ---------------------------------------------------------------- 2. cenueksperts pārbaude
 
     def match_products(self, query: str, names: List[str]) -> Optional[List[int]]:

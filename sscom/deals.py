@@ -16,7 +16,9 @@ import re
 import statistics
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
+import httpx
 
 from sqlalchemy import select, update
 
@@ -51,6 +53,9 @@ FAST_MIN_KNOWN = 5
 FAST7_MIN = float(os.getenv("DEAL_FAST7_MIN", "0.5"))
 FAST_DAYS_MAX = float(os.getenv("DEAL_FAST_DAYS_MAX", "4"))
 SLOW_DAYS = 12
+# Tukšs apraksts -> GPT skatās bildes (~40 sludinājumi mēnesī, 2026-12)
+PHOTO_MAX = 4
+PHOTO_MIN_PRICE = 20
 # RAM: Edgars pērk arī, ja pārdošana ilgst >1 nedēļu (vecām ierīcēm vajag 16GB). Backtest 60 d:
 # 20 paziņojumi, 11 pazuda ≤3 d, 4 gāja >2 ned. (vecais ≤4 d noteikums — 0 paziņojumu)
 RAM_FAST7_MIN = float(os.getenv("DEAL_RAM_FAST7_MIN", "0.4"))
@@ -154,6 +159,14 @@ class DealEngine:
                                 l.params, l.price, l.city)
         if facts is None:
             return None
+        if is_vague(facts) and l.photos and l.price >= PHOTO_MIN_PRICE:
+            # Edgars: "nezin cenu, tirgo pa lēto" — teksts tukšs, vērtība redzama tikai bildēs
+            imgs = fetch_photos(l.photos[:PHOTO_MAX])
+            pf = self.ai.extract_from_photos(l.category, l.subcategory, l.title, l.description or "",
+                                             l.params, l.price, l.city, imgs) if imgs else None
+            if pf and pf.get("photo_findings") and not _no_model(pf):
+                log.info("Bildes: %s -> %s", l.url, pf.get("photo_findings"))
+                facts = pf
         values = dict(model_key=normalize_key(facts["model_key"]) or None,
                       item_type=facts["item_type"], ai_json=json.dumps(facts, ensure_ascii=False),
                       ai_at=db.now())
@@ -736,12 +749,40 @@ def shop_line(d: Optional["Deal"]) -> Optional[str]:
 
 
 def gen_line(facts: Dict[str, Any]) -> Optional[str]:
-    """📅 2021 · Intel 11. paaudze (Tiger Lake) · DDR4 — orientējoša gradācija."""
+    """📅 2021 · Intel 11. paaudze (Tiger Lake) · DDR4 — orientējoša gradācija.
+    + 📷 rinda, ja fakti nolasīti no bildēm (apraksts bija tukšs)."""
     parts = [str(facts["release_year"]) if facts.get("release_year") else None,
              facts.get("cpu_generation"), facts.get("ram_type")]
     parts = [re.sub(r"(\d+)\s*(?:st|nd|rd|th)\.?\s*(?:gen(?:eration)?|paaudze)", r"\1. paaudze", p, flags=re.I)
              for p in parts if p]
-    return "📅 " + html.escape(" · ".join(parts)) if parts else None
+    out = ["📅 " + html.escape(" · ".join(parts))] if parts else []
+    if facts.get("photo_findings"):
+        out.append("📷 <i>apraksta nav — no bildēm:</i> " + html.escape(facts["photo_findings"][:200]))
+    return "\n".join(out) or None
+
+
+def _no_model(facts: Dict[str, Any]) -> bool:
+    return (facts.get("model_key") or "").strip().lower() in ("", "unknown", "?", "n/a", "none")
+
+
+def is_vague(facts: Dict[str, Any]) -> bool:
+    """Teksts neko nepasaka: nav modeļa, vai dators/portatīvais bez CPU un GPU."""
+    return (_no_model(facts)
+            or (facts.get("item_type") in ("desktop", "laptop", "bundle")
+                and not facts.get("cpu") and not facts.get("gpu")))
+
+
+def fetch_photos(urls: List[str]) -> List[Tuple[bytes, str]]:
+    """ss.com bildes (publiskas, tas pats CDN, ko rāda lapa). Kļūdas — klusi izlaižam."""
+    out = []
+    for u in urls:
+        try:
+            r = httpx.get(u, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
+            if r.status_code == 200 and r.content[:3] == b"\xff\xd8\xff":
+                out.append((r.content, "image/jpeg"))
+        except httpx.HTTPError as e:
+            log.debug("bilde %s: %s", u, e)
+    return out
 
 
 def format_eval_line(facts: Dict[str, Any], d: Deal, po: Optional[PartOut] = None) -> str:
