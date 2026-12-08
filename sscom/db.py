@@ -89,6 +89,9 @@ scrape_log = Table(
 )
 
 
+MINE_REASON = "Edgara paša sludinājums"
+
+
 def now() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)  # glabājam UTC bez tz
 
@@ -238,8 +241,11 @@ class Store:
 
     def set_dealer(self, ss_id: str, score: int, reasons: List[str], dealer: bool) -> None:
         with self.engine.begin() as c:
-            c.execute(update(listings).where(listings.c.ss_id == ss_id).values(
-                is_dealer=int(dealer), dealer_score=score, dealer_reasons="; ".join(reasons) or None))
+            c.execute(update(listings).where(
+                listings.c.ss_id == ss_id,
+                # Edgara paša sludinājumi paliek izslēgti no statistikas (tgbot "mans sludinājums")
+                (listings.c.dealer_reasons.is_(None)) | (~listings.c.dealer_reasons.like(MINE_REASON + "%"))
+            ).values(is_dealer=int(dealer), dealer_score=score, dealer_reasons="; ".join(reasons) or None))
 
     def mark_notified(self, ss_id: str, filter_name: str) -> None:
         with self.engine.begin() as c:

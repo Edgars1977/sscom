@@ -51,6 +51,9 @@ purchase_items = Table(
 
 # Detaļas tips no nosaukuma (ja ievadīts ar roku)
 _TYPE_RES = [
+    # vesela iekārta pirms detaļām ("MacBook Pro i9 32GB 1TB" nav disks)
+    ("laptop", r"\b(macbook|thinkpad|latitude|elitebook|probook|ideapad|vivobook|zenbook|aspire|pavilion|"
+               r"inspiron|xps|legion|omen|victus|rog|tuf|nitro|predator|surface|laptop|portat[iī]v|noutbuk|ноутбук)"),
     ("gpu", r"\b(rtx|gtx|gt\s?\d|rx\s?\d|radeon|quadro|geforce|arc\s?a\d)"),
     ("cpu", r"\b(i[3579][\s-]?\d{3,5}|ryzen|xeon|pentium|celeron|athlon|core\s?ultra|fx[\s-]?\d{4})"),
     ("ram", r"\bddr\s?[2-5]|\bram\b|operat[iī]v"),
@@ -245,6 +248,31 @@ def delete_item(store: db.Store, item_id: int) -> None:
         update_purchase(store, pid)
 
 
+def _similar_prices(store: db.Store, key: Optional[str], days: int = 90) -> List[float]:
+    """Privāto sludinājumu cenas, kuru virsrakstā/modelī ir visi atslēgas vārdi (portatīvajiem nav ceļveža
+    grupas — bez tām GPT MacBook Pro 16 2019 novērtēja ~780 €, reāli 400–480 €)."""
+    import json as _json
+    from datetime import timedelta
+    tokens = [t for t in re.split(r"[\s/,]+", (key or "").lower()) if t]
+    if len(tokens) < 2:
+        return []
+    L = db.listings
+    with store.engine.connect() as c:
+        rows = c.execute(select(L.c.title, L.c.model_key, L.c.price, L.c.ai_json).where(
+            L.c.is_dealer == 0, L.c.price.isnot(None), L.c.first_seen >= db.now() - timedelta(days=days),
+            L.c.status.in_(["active", "disappeared"]))).all()
+    out = []
+    for r in rows:
+        blob = f"{r.title or ''} {r.model_key or ''}".lower()
+        facts = _json.loads(r.ai_json or "{}")
+        blob += f" {facts.get('release_year') or ''}"
+        if facts.get("condition") in ("broken", "for_parts") or r.price < 20:
+            continue
+        if all(t in blob or t in blob.replace(" ", "") for t in tokens):
+            out.append(float(r.price))
+    return sorted(out)[:25]
+
+
 def appraise(store: db.Store, purchase_id: int, ai=None, only_missing: bool = False) -> int:
     """Tirgus cena katrai nepārdotai detaļai: ceļvedis (≥2 sludinājumi) vai GPT. Pēc tam pārdala.
     only_missing: vērtē tikai detaļas bez tirgus cenas (piem. tikko pievienotu)."""
@@ -260,11 +288,16 @@ def appraise(store: db.Store, purchase_id: int, ai=None, only_missing: bool = Fa
         if g is not None and g.n >= 2:
             updates[i.id] = dict(market_value=round(g.price_median), market_src=f"ss.com {g.n}× ({g.guide_key})",
                                  guide_key=key)
+        elif g is None and len(sim := _similar_prices(store, key)) >= 4:
+            # GPT ignorē salīdzinājumus (MacBook: 620 € pret reāliem 365–480 €) — ņemam tirgu tieši
+            updates[i.id] = dict(market_value=round(sim[int(0.7 * (len(sim) - 1))]),
+                                 market_src=f"ss.com {len(sim)}× līdzīgi", guide_key=key)
         else:
             ask.append((i, key, g))
     if ask and ai is not None and ai.enabled:
         comps = [{"type": i.item_type or infer_type(i.name) or "other", "key": i.name,
-                  "ss_com_prices": [g.price_median] if g is not None else []} for i, _, g in ask]
+                  "ss_com_prices": [g.price_median] if g is not None else _similar_prices(store, key)}
+                 for i, _, g in ask]
         with store.engine.connect() as c:
             total = c.execute(select(purchases.c.total_price).where(purchases.c.id == purchase_id)).scalar()
         est = ai.estimate_parts(comps, total or 0)

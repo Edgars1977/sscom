@@ -127,9 +127,11 @@ INTENT_SCHEMA = {
                                               "help", "other"]},
         "query": {"type": "string"},
         "price": {"type": ["number", "null"]},
+        "date": {"type": ["string", "null"], "description": "record_purchase: purchase date YYYY-MM-DD if he names "
+                 "one ('24.10', 'vakar'), else null"},
         "reply_lv": {"type": "string"},
     },
-    "required": ["intent", "query", "price", "reply_lv"],
+    "required": ["intent", "query", "price", "date", "reply_lv"],
 }
 
 
@@ -313,7 +315,8 @@ class AI:
                           "reply_lv: for help/other — ONE short friendly Latvian sentence saying what you understood "
                           "(a list of real features is appended automatically — do not invent or suggest features); "
                           "otherwise empty.",
-                          json.dumps({"message": text, "last_alert_title": last_alert}, ensure_ascii=False),
+                          json.dumps({"message": text, "last_alert_title": last_alert,
+                                      "today": __import__("datetime").date.today().isoformat()}, ensure_ascii=False),
                           INTENT_SCHEMA)
 
     def chat(self, system: str, user: str) -> Optional[str]:

@@ -48,6 +48,7 @@ STUCK_SECONDS = 180       # getUpdates long-poll ir 30 s — ja >3 min nav cikla
 
 SS_URL = re.compile(r"https?://(?:www\.|m\.)?ss\.(?:com|lv)(/msg/[^\s?#]+\.html)", re.I)
 VINTED_URL = re.compile(r"https?://(?:www\.)?vinted\.[a-z.]+/items/(\d+)(?:-([\w-]+))?", re.I)
+MINE_RE = re.compile(r"\b(mans|manējais|manejais|mana|manu|savs|savu|мой|моё|мое)\b", re.I)
 FB_URL = re.compile(r"facebook\.com|fb\.com|fb\.me", re.I)
 PRICE_RE = re.compile(r"(\d[\d\s.,]{0,7})\s*(?:€|eur|eiro)", re.I)
 
@@ -60,7 +61,8 @@ HELP = (
     "• 🛍 <b>Vinted</b> ekrānuzņēmums — rēķinu ar nodevu un piegādi, saku, cik piedāvāt (atsevišķa bāze)\n"
     "• <b>Mērķa cena</b> — „paziņo, ja NVMe 1TB zem 50 €”\n"
     "• <b>Atskaite</b> — „kā gāja šonedēļ?”\n"
-    "• <b>Pirkums</b> — „nopirku Toshiba NVMe 512GB par 42,50”\n"
+    "• <b>Pirkums</b> — „nopirku Toshiba NVMe 512GB par 42,50” (var pielikt datumu)\n"
+    "• <b>Mans sludinājums</b> + ss.com saite — neziņoju, nejaucu statistikā, sasaistu ar pirkumu\n"
     "• ✅ <b>Nopirku</b> / 👎 <b>Neinteresē</b> pogas zem sludinājumiem\n"
 )
 
@@ -253,6 +255,8 @@ class TgBot:
             return self.review_vinted(title, text, parser.parse_price(price.group(0).replace("eur", "€")), None,
                                       vlink.group(0), vlink.group(1), mid)
         link = SS_URL.search(text)
+        if link and MINE_RE.search(text):
+            return self.mark_mine("https://www.ss.com" + link.group(1), mid)
         if link:
             return self.review_link("https://www.ss.com" + link.group(1), mid)
         if FB_URL.search(text):
@@ -347,7 +351,7 @@ class TgBot:
                 telegram.send_text("Lai ierakstītu pirkumu, vajag preci un summu, piem. "
                                    "„nopirku Toshiba NVMe 512GB par 42,50”.", reply_to=mid)
                 return
-            return self.record_purchase(query, float(price), text, mid)
+            return self.record_purchase(query, float(price), text, mid, it.get("date"))
         if intent == "weekly_report":
             from . import report
             telegram.send_text(report.build(self.store, 7), reply_to=mid)
@@ -726,12 +730,22 @@ class TgBot:
             return
         telegram.answer_callback(cq["id"])
 
-    def record_purchase(self, name: str, price: float, text: str, mid: int) -> None:
+    def record_purchase(self, name: str, price: float, text: str, mid: int, when: Optional[str] = None) -> None:
         """Pirkums no brīva teksta (ne no paziņojuma) — piem. Vinted, FB, veikalā."""
+        from datetime import date
+        try:
+            bought = date.fromisoformat(when) if when else None
+            if bought and bought.year != date.today().year:
+                # GPT mēdz paņemt gadu no modeļa ("MacBook 2019 … 24.10") — pirkums ir pēdējo 12 mēn. laikā
+                bought = bought.replace(year=date.today().year)
+            if bought and bought > date.today():
+                bought = bought.replace(year=bought.year - 1)
+        except ValueError:
+            bought = None
         t = inventory.infer_type(name)
         pid = inventory.add_purchase(self.store, title=name[:200], total_price=price,
                                      items=[{"name": name, "item_type": t, "guide_key": inventory.item_key(name, t)}],
-                                     note=text[:300])
+                                     note=text[:300], bought_at=bought)
         try:
             inventory.appraise(self.store, pid, self.deals.ai)
         except Exception:
@@ -745,6 +759,41 @@ class TgBot:
             + (f" · tirgū ~{mv:.0f} €" if mv else "") + ".\n"
             "Ja summa nepareiza — <b>atbildi uz šo ziņu ar summu</b>, piem. <code>40</code>.",
             reply_to=mid, kind="purchase", ref=pid)
+
+    def mark_mine(self, url: str, mid: int) -> None:
+        """"mans sludinājums <saite>": ne paziņojumos, ne statistikā; pirkumu sasaista kā "izlikts"."""
+        L, I = db.listings, inventory.purchase_items
+        path = re.search(r"/msg/[^ ]+\.html", url).group(0)
+        with self.store.engine.connect() as c:
+            r = c.execute(select(L).where(L.c.url.like(f"%{path}"), L.c.status == "active")).first()
+        if r is None:
+            telegram.send_text("Šī sludinājuma vēl nav manā datubāzē (jauns sludinājums parādās ~10 min laikā). "
+                               "Pamēģini vēlreiz nedaudz vēlāk.", reply_to=mid)
+            return
+        with self.store.engine.begin() as c:
+            c.execute(update(L).where(L.c.ss_id == r.ss_id).values(
+                is_dealer=1, dealer_reasons=db.MINE_REASON, feedback="mine"))
+            items = c.execute(select(I).where(I.c.status.in_(["stock", "listed"]))).all()
+        # kurš pirkums tas ir: tā pati ceļveža grupa vai kopīgi modeļa vārdi
+        words = set(re.findall(r"[a-z0-9]{2,}", f"{r.model_key or ''} {r.guide_key or ''}".lower()))
+        def score(i) -> int:
+            if r.guide_key and i.guide_key == r.guide_key:
+                return 100
+            return len(words & set(re.findall(r"[a-z0-9]{2,}", (i.name or "").lower())))
+        best = max(items, key=score, default=None)
+        title = html.escape((r.title or "")[:70])
+        if best is not None and score(best) >= 2:
+            inventory.update_item(self.store, best.id, status="listed", listed_price=r.price)
+            profit = (r.price or 0) - (best.cost or 0)
+            telegram.send_text(
+                f"🏷 Atzīmēts kā tavs: <b>{title}</b> — nesūtīšu paziņojumus un neskaitīšu tirgus statistikā.\n"
+                f"📦 Sasaistīts ar pirkumu <b>{html.escape(best.name[:60])}</b> (pašizmaksa {best.cost:.0f} €) → "
+                f"izlikts par {r.price:.0f} € (peļņa ~{profit:+.0f} €).", reply_to=mid)
+        else:
+            telegram.send_text(
+                f"🏷 Atzīmēts kā tavs: <b>{title}</b> — nesūtīšu paziņojumus un neskaitīšu tirgus statistikā.\n"
+                "📦 Pirkumos neatradu atbilstošu preci. Ieraksti to, piem. „nopirku MacBook Pro 16 2019 i9 "
+                "32GB 1TB 24.10 par 270”, un pēc tam atsūti saiti vēlreiz.", reply_to=mid)
 
     def set_purchase_price(self, purchase_id: int, price: float, reply_to: int) -> None:
         inventory.update_purchase(self.store, purchase_id, total_price=price)
