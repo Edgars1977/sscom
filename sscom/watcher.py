@@ -229,8 +229,38 @@ class Watcher:
         """Analizē vecos privātos sludinājumus (bez paziņojumiem), lai būtu ar ko salīdzināt."""
         if self.deals is None or not self.deals.enabled:
             return 0
+        import time
+        from datetime import timedelta
+        from . import ai as ai_mod
         from .deals import ANALYSE_MAX_PRICE
         L = db.listings
+        if ai_mod.outage():
+            # AI nav (kredīti u.c.) — ik 10 min viens mēģinājums, lai pamanītu atkopšanos
+            if time.time() - getattr(self, "_ai_probe", 0) < 600:
+                return 0
+            self._ai_probe = time.time()
+            limit = 1
+        # 1) nokavētie: aktīvi pēdējās 3 dienās, bez AI (piem. AI nestrādāja) — pilns vērtējums ar paziņojumiem
+        tried = self.__dict__.setdefault("_catchup_tried", set())
+        with self.store.engine.connect() as c:
+            missed = c.execute(
+                select(L).where(L.c.ai_json.is_(None), L.c.is_dealer == 0, L.c.status == "active",
+                                L.c.price.isnot(None), L.c.price <= ANALYSE_MAX_PRICE,
+                                L.c.first_seen >= db.now() - timedelta(days=3))
+                .order_by(L.c.first_seen.desc()).limit(limit * 3)).all()
+        missed = [r for r in missed if r.ss_id not in tried][:limit]
+        for r in missed:
+            tried.add(r.ss_id)
+            try:
+                self.deals.handle_new(db.row_to_listing(r))
+            except Exception:
+                log.exception("Nokavētā sludinājuma vērtēšana neizdevās: %s", r.url)
+            if ai_mod.outage():
+                tried.discard(r.ss_id)  # vēl nestrādā — mēģināsim vēlāk
+                return 0
+        if missed:
+            log.info("Nokavētie sludinājumi izvērtēti: %d", len(missed))
+            return len(missed)
         with self.store.engine.connect() as c:
             rows = c.execute(
                 select(L).where(L.c.ai_at.is_(None), L.c.is_dealer == 0, L.c.price.isnot(None),
@@ -249,6 +279,8 @@ class Watcher:
         for r in rows:
             l = db.row_to_listing(r)
             if self.deals.analyse(l) is None:
+                if ai_mod.outage():
+                    return done  # AI nav — neatzīmējam kā apstrādātu
                 # atzīmējam, lai neķertos pie tā paša bezgalīgi
                 with self.store.engine.begin() as c:
                     c.execute(db.listings.update().where(L.c.ss_id == r.ss_id).values(ai_at=db.now()))

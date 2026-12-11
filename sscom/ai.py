@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
@@ -123,11 +124,11 @@ INTENT_SCHEMA = {
     "type": "object", "additionalProperties": False,
     "properties": {
         "intent": {"type": "string", "enum": ["listing_question", "market_question", "evaluate_listing",
-                                              "set_target", "weekly_report", "correction", "record_purchase",
+                                              "set_target", "weekly_report", "correction", "record_purchase", "record_sale",
                                               "help", "other"]},
         "query": {"type": "string"},
         "price": {"type": ["number", "null"]},
-        "date": {"type": ["string", "null"], "description": "record_purchase: purchase date YYYY-MM-DD if he names "
+        "date": {"type": ["string", "null"], "description": "record_purchase/record_sale: date YYYY-MM-DD if he names "
                  "one ('24.10', 'vakar'), else null"},
         "reply_lv": {"type": "string"},
     },
@@ -149,6 +150,40 @@ PARTS_SCHEMA = {
     },
     "required": ["parts", "verdict_lv"],
 }
+
+
+# AI pieejamība (kopīga visiem AI objektiem). 2026-12-09: beidzās kredīti — 2 dienas bez paziņojumiem,
+# neviens nepamanīja. Tagad: brīdinājums Telegramā + backfill pēc atkopšanās (watcher.backfill_ai).
+OUTAGE: Dict[str, Any] = {"since": None, "msg": None, "alerted": 0.0}
+OUTAGE_ALERT_EVERY = 6 * 3600
+
+
+def outage() -> bool:
+    return OUTAGE["since"] is not None
+
+
+def _outage(msg: str) -> None:
+    import time
+    from . import telegram
+    if OUTAGE["since"] is None:
+        OUTAGE["since"] = time.time()
+    OUTAGE["msg"] = msg
+    if time.time() - OUTAGE["alerted"] > OUTAGE_ALERT_EVERY:
+        OUTAGE["alerted"] = time.time()
+        telegram.send_text("🚨 <b>AI nestrādā</b> — jaunos sludinājumus nevaru novērtēt, darījumu paziņojumu nebūs.\n"
+                           f"OpenAI: <i>{msg[:160].replace('<', '&lt;')}</i>\n"
+                           "Ja tie ir kredīti — papildini platform.openai.com → Billing. Kad AI atkal strādās, "
+                           "pēdējo 3 dienu aktīvos sludinājumus izvērtēšu automātiski.")
+
+
+def _recovered() -> None:
+    import time
+    from . import telegram
+    if OUTAGE["since"] is not None:
+        hours = (time.time() - OUTAGE["since"]) / 3600
+        OUTAGE.update(since=None, msg=None, alerted=0.0)
+        log.info("OpenAI atkal strādā (pēc %.1f h)", hours)
+        telegram.send_text(f"✅ AI atkal strādā (nestrādāja ~{hours:.0f} h). Izvērtēju nokavētos sludinājumus.")
 
 
 class AI:
@@ -180,8 +215,12 @@ class AI:
             log.warning("OpenAI %s neizdevās: %s", purpose, e)
             return None
         if "error" in data:
-            log.warning("OpenAI %s kļūda: %s", purpose, data["error"].get("message", "")[:200])
+            msg = data["error"].get("message", "")
+            log.warning("OpenAI %s kļūda: %s", purpose, msg[:200])
+            if re.search(r"credit|quota|billing|insufficient|api key|unauthori", msg, re.I):
+                _outage(msg)
             return None
+        _recovered()
         usage = data.get("usage", {})
         with self.store.engine.begin() as c:
             c.execute(ai_usage.insert().values(
@@ -308,6 +347,8 @@ class AI:
                           "- record_purchase: he says he BOUGHT something and gives what he paid ('nopirku toshiba "
                           "xg5 512gb nvme par 42,50', 'paņēmu rtx 3060 par 180', 'ieraksti pirkumu: ...') — query = the "
                           "item as bought, with brand/model/capacity (e.g. 'Toshiba XG5 NVMe 512GB'), price = total paid\n"
+                          "- record_sale: he says he SOLD something ('pārdevu toshiba nvme par 60', 'atdevu macbook "
+                          "pa 350') — query = the item, price = sale price, date if named\n"
                           "- help: asks what the bot can do\n"
                           "- other: greeting, unclear, unrelated\n"
                           "query: short product/category search phrase in English-ish tokens as on ss.com "

@@ -49,6 +49,11 @@ STUCK_SECONDS = 180       # getUpdates long-poll ir 30 s — ja >3 min nav cikla
 SS_URL = re.compile(r"https?://(?:www\.|m\.)?ss\.(?:com|lv)(/msg/[^\s?#]+\.html)", re.I)
 VINTED_URL = re.compile(r"https?://(?:www\.)?vinted\.[a-z.]+/items/(\d+)(?:-([\w-]+))?", re.I)
 MINE_RE = re.compile(r"\b(mans|manējais|manejais|mana|manu|savs|savu|мой|моё|мое)\b", re.I)
+BUY_SELL_RE = re.compile(r"^\s*(nopirku|paņēmu|panemu|ieraksti pirkumu:?|pārdevu|pardevu|atdevu)\s+(.+?)\s+"
+                         r"(?:(\d{1,2})\.(\d{1,2})\.?\s+)?(?:par|pa|за)\s*(\d+(?:[.,]\d{1,2})?)\s*(?:€|eur\w*)?\s*$",
+                         re.I | re.S)
+SOLD_RE = re.compile(r"\b(pārdev|pardev|atdev|продал|отдал)", re.I)
+SALE_PRICE_RE = re.compile(r"(?:\bpar|\bpa|\bза)\s*(\d+(?:[.,]\d{1,2})?)", re.I)
 FB_URL = re.compile(r"facebook\.com|fb\.com|fb\.me", re.I)
 PRICE_RE = re.compile(r"(\d[\d\s.,]{0,7})\s*(?:€|eur|eiro)", re.I)
 
@@ -62,6 +67,7 @@ HELP = (
     "• <b>Mērķa cena</b> — „paziņo, ja NVMe 1TB zem 50 €”\n"
     "• <b>Atskaite</b> — „kā gāja šonedēļ?”\n"
     "• <b>Pirkums</b> — „nopirku Toshiba NVMe 512GB par 42,50” (var pielikt datumu)\n"
+    "• <b>Pārdevu</b> — „pārdevu &lt;saite vai prece&gt; par 350” — rēķinu peļņu\n"
     "• <b>Mans sludinājums</b> + ss.com saite — neziņoju, nejaucu statistikā, sasaistu ar pirkumu\n"
     "• ✅ <b>Nopirku</b> / 👎 <b>Neinteresē</b> pogas zem sludinājumiem\n"
 )
@@ -255,6 +261,13 @@ class TgBot:
             return self.review_vinted(title, text, parser.parse_price(price.group(0).replace("eur", "€")), None,
                                       vlink.group(0), vlink.group(1), mid)
         link = SS_URL.search(text)
+        if link and SOLD_RE.search(text):
+            m = SALE_PRICE_RE.search(text) or PRICE_RE.search(text)
+            if not m:
+                telegram.send_text("Par cik pārdevi? Uzraksti, piem. „pārdevu <saite> par 350”.", reply_to=mid)
+                return
+            return self.mark_mine("https://www.ss.com" + link.group(1), mid,
+                                  sold_price=float(re.sub(r"[^\d.,]", "", m.group(1)).replace(",", ".")))
         if link and MINE_RE.search(text):
             return self.mark_mine("https://www.ss.com" + link.group(1), mid)
         if link:
@@ -317,6 +330,15 @@ class TgBot:
         self._review(l, facts, mid, source="✏️")
 
     def route(self, text: str, mid: int) -> None:
+        # pirkums/pārdošana bez AI (strādā arī, ja OpenAI nav pieejams)
+        m = BUY_SELL_RE.match(text)
+        if m:
+            from datetime import date
+            when = f"{date.today().year}-{int(m.group(4)):02d}-{int(m.group(3)):02d}" if m.group(3) else None
+            price = float(m.group(5).replace(",", "."))
+            if m.group(1).lower().startswith(("nopirk", "paņēm", "panem", "ieraksti")):
+                return self.record_purchase(m.group(2).strip(" ,"), price, text, mid, when)
+            return self.record_sale(m.group(2).strip(" ,"), price, when, mid)
         if not self.deals.ai.enabled:
             telegram.send_text(HELP, reply_to=mid)
             return
@@ -352,6 +374,13 @@ class TgBot:
                                    "„nopirku Toshiba NVMe 512GB par 42,50”.", reply_to=mid)
                 return
             return self.record_purchase(query, float(price), text, mid, it.get("date"))
+        if intent == "record_sale":
+            if not query or not price:
+                telegram.send_text("Lai ierakstītu pārdošanu, vajag preci un summu, piem. "
+                                   "„pārdevu Toshiba NVMe 512GB par 60” vai „pārdevu <ss.com saite> par 350”.",
+                                   reply_to=mid)
+                return
+            return self.record_sale(query, float(price), it.get("date"), mid)
         if intent == "weekly_report":
             from . import report
             telegram.send_text(report.build(self.store, 7), reply_to=mid)
@@ -760,12 +789,25 @@ class TgBot:
             "Ja summa nepareiza — <b>atbildi uz šo ziņu ar summu</b>, piem. <code>40</code>.",
             reply_to=mid, kind="purchase", ref=pid)
 
-    def mark_mine(self, url: str, mid: int) -> None:
-        """"mans sludinājums <saite>": ne paziņojumos, ne statistikā; pirkumu sasaista kā "izlikts"."""
-        L, I = db.listings, inventory.purchase_items
+    def _find_item(self, name_words: set, guide_key: Optional[str]):
+        """Kurš nepārdotais pirkums tas ir: tā pati ceļveža grupa vai ≥2 kopīgi modeļa vārdi."""
+        I = inventory.purchase_items
+        with self.store.engine.connect() as c:
+            items = c.execute(select(I).where(I.c.status.in_(["stock", "listed"]))).all()
+        def score(i) -> int:
+            if guide_key and i.guide_key == guide_key:
+                return 100
+            return len(name_words & set(re.findall(r"[a-z0-9]{2,}", (i.name or "").lower())))
+        best = max(items, key=score, default=None)
+        return best if best is not None and score(best) >= 2 else None
+
+    def mark_mine(self, url: str, mid: int, sold_price: Optional[float] = None) -> None:
+        """"mans sludinājums <saite>": ne paziņojumos, ne statistikā; pirkumu sasaista kā "izlikts".
+        sold_price ("pārdevu <saite> par 350"): pirkumu atzīmē kā pārdotu."""
+        L = db.listings
         path = re.search(r"/msg/[^ ]+\.html", url).group(0)
         with self.store.engine.connect() as c:
-            r = c.execute(select(L).where(L.c.url.like(f"%{path}"), L.c.status == "active")).first()
+            r = c.execute(select(L).where(L.c.url.like(f"%{path}%")).order_by(L.c.first_seen.desc())).first()
         if r is None:
             telegram.send_text("Šī sludinājuma vēl nav manā datubāzē (jauns sludinājums parādās ~10 min laikā). "
                                "Pamēģini vēlreiz nedaudz vēlāk.", reply_to=mid)
@@ -773,27 +815,53 @@ class TgBot:
         with self.store.engine.begin() as c:
             c.execute(update(L).where(L.c.ss_id == r.ss_id).values(
                 is_dealer=1, dealer_reasons=db.MINE_REASON, feedback="mine"))
-            items = c.execute(select(I).where(I.c.status.in_(["stock", "listed"]))).all()
-        # kurš pirkums tas ir: tā pati ceļveža grupa vai kopīgi modeļa vārdi
         words = set(re.findall(r"[a-z0-9]{2,}", f"{r.model_key or ''} {r.guide_key or ''}".lower()))
-        def score(i) -> int:
-            if r.guide_key and i.guide_key == r.guide_key:
-                return 100
-            return len(words & set(re.findall(r"[a-z0-9]{2,}", (i.name or "").lower())))
-        best = max(items, key=score, default=None)
-        title = html.escape((r.title or "")[:70])
-        if best is not None and score(best) >= 2:
-            inventory.update_item(self.store, best.id, status="listed", listed_price=r.price)
-            profit = (r.price or 0) - (best.cost or 0)
+        item = self._find_item(words, r.guide_key)
+        head = (f"🏷 Atzīmēts kā tavs: <b>{html.escape((r.title or '')[:70])}</b> — "
+                "neskaitu tirgus statistikā" + ("" if sold_price else ", nesūtu paziņojumus") + ".")
+        if item is None:
+            what = "pārdošanu" if sold_price else "to"
             telegram.send_text(
-                f"🏷 Atzīmēts kā tavs: <b>{title}</b> — nesūtīšu paziņojumus un neskaitīšu tirgus statistikā.\n"
-                f"📦 Sasaistīts ar pirkumu <b>{html.escape(best.name[:60])}</b> (pašizmaksa {best.cost:.0f} €) → "
-                f"izlikts par {r.price:.0f} € (peļņa ~{profit:+.0f} €).", reply_to=mid)
-        else:
-            telegram.send_text(
-                f"🏷 Atzīmēts kā tavs: <b>{title}</b> — nesūtīšu paziņojumus un neskaitīšu tirgus statistikā.\n"
-                "📦 Pirkumos neatradu atbilstošu preci. Ieraksti to, piem. „nopirku MacBook Pro 16 2019 i9 "
-                "32GB 1TB 24.10 par 270”, un pēc tam atsūti saiti vēlreiz.", reply_to=mid)
+                head + "\n📦 Pirkumos neatradu atbilstošu preci. Ieraksti pirkumu, piem. „nopirku MacBook Pro 16 "
+                f"2019 i9 32GB 1TB 24.10 par 270”, un pēc tam atsūti {what} vēlreiz.", reply_to=mid)
+            return
+        if sold_price:
+            return self._sold(item, sold_price, None, mid, head)
+        inventory.update_item(self.store, item.id, status="listed", listed_price=r.price)
+        telegram.send_text(
+            head + f"\n📦 Sasaistīts ar pirkumu <b>{html.escape(item.name[:60])}</b> (pašizmaksa {item.cost:.0f} €) → "
+            f"izlikts par {r.price:.0f} € (peļņa ~{(r.price or 0) - (item.cost or 0):+.0f} €).", reply_to=mid)
+
+    def record_sale(self, name: str, price: float, when: Optional[str], mid: int) -> None:
+        """"pārdevu Toshiba NVMe par 60" (bez saites)."""
+        words = set(re.findall(r"[a-z0-9]{2,}", name.lower()))
+        t = inventory.infer_type(name)
+        item = self._find_item(words, inventory.item_key(name, t))
+        if item is None:
+            telegram.send_text(f"Pirkumos neatradu „{html.escape(name[:60])}”. Ieraksti vispirms pirkumu "
+                               "(„nopirku … par …”) vai atsūti pārdošanu ar ss.com saiti.", reply_to=mid)
+            return
+        self._sold(item, price, when, mid, None)
+
+    def _sold(self, item, price: float, when: Optional[str], mid: int, head: Optional[str]) -> None:
+        from datetime import date
+        try:
+            sold_at = date.fromisoformat(when) if when else date.today()
+            if sold_at > date.today():
+                sold_at = date.today()
+        except ValueError:
+            sold_at = date.today()
+        inventory.update_item(self.store, item.id, status="sold", sold_price=price, sold_at=sold_at)
+        with self.store.engine.connect() as c:
+            bought = c.execute(select(inventory.purchases.c.bought_at).where(
+                inventory.purchases.c.id == item.purchase_id)).scalar()
+        profit = price - (item.cost or 0)
+        days = f" · {(sold_at - bought).days} d" if bought else ""
+        telegram.send_text(
+            (head + "\n" if head else "")
+            + f"💰 Pārdots: <b>{html.escape(item.name[:60])}</b> par {price:.0f} € "
+            f"(pašizmaksa {item.cost:.0f} € → <b>{profit:+.0f} €</b>, {profit / item.cost * 100 if item.cost else 0:+.0f}%"
+            f"{days}).", reply_to=mid)
 
     def set_purchase_price(self, purchase_id: int, price: float, reply_to: int) -> None:
         inventory.update_purchase(self.store, purchase_id, total_price=price)
