@@ -392,6 +392,21 @@ class DealEngine:
 
     # ---------------------------------------------------------------- jauns sludinājums
 
+    def _send(self, l: Listing, facts: Dict[str, Any], text: str) -> Optional[int]:
+        """Darījuma ziņa + rinda "cik tādu vēl ir pārdošanā" (pirms ss.com saites)."""
+        line = self.active_line(l, facts)
+        if line:
+            body, sep, link = text.rpartition("\n<a href=")
+            text = f"{body}\n{line}{sep}{link}" if sep else f"{text}\n{line}"
+        return telegram.send_listing(l, "", text=text)
+
+    def active_line(self, l: Listing, facts: Dict[str, Any]) -> Optional[str]:
+        try:
+            return active_line(self.store, l, facts)
+        except Exception:
+            log.exception("Aktīvo skaits neizdevās: %s", l.url)
+            return None
+
     def location_ok(self, l: Listing, facts: Dict[str, Any]) -> bool:
         city = (l.city or "").lower()
         return any(loc in city for loc in LOCATIONS) or bool(facts.get("delivers_to_riga"))
@@ -424,7 +439,7 @@ class DealEngine:
             lines.append("⚠️ " + e(facts["defects"][:150]))
         lines.append(f"📍 {e(l.city or '?')}")
         lines.append(f'<a href="{e(l.url)}">Atvērt ss.com</a>')
-        if telegram.send_listing(l, "", text="\n".join(lines)):
+        if self._send(l, facts, "\n".join(lines)):
             with self.store.engine.begin() as c:
                 c.execute(update(db.listings).where(db.listings.c.ss_id == l.ss_id).values(
                     notified_at=db.now(), notified_price=l.price, deal_sent_at=db.now(), matched_filter="AI mana cena"))
@@ -459,7 +474,7 @@ class DealEngine:
             lines.append("⚠️ " + e(facts["defects"][:150]))
         lines.append(f"📍 {e(l.city or '?')}")
         lines.append(f'<a href="{e(l.url)}">Atvērt ss.com</a>')
-        if telegram.send_listing(l, "", text="\n".join(lines)):
+        if self._send(l, facts, "\n".join(lines)):
             with self.store.engine.begin() as c:
                 c.execute(update(db.listings).where(db.listings.c.ss_id == l.ss_id).values(
                     notified_at=db.now(), notified_price=l.price, deal_sent_at=db.now(), matched_filter="AI ātrais flips"))
@@ -526,7 +541,7 @@ class DealEngine:
             lines.append(f"📍 {e(l.city or '?')}")
             lines.append(f'<a href="{e(l.url)}">Atvērt ss.com</a>')
             body = "\n".join(lines)
-        if telegram.send_listing(l, "", text=head + "\n" + body):
+        if self._send(l, facts, head + "\n" + body):
             with self.store.engine.begin() as c:
                 c.execute(update(L).where(L.c.ss_id == ss_id).values(
                     notified_at=db.now(), notified_price=new_price, deal_sent_at=db.now(),
@@ -574,7 +589,7 @@ class DealEngine:
         if facts.get("defects"):
             lines.append("⚠️ " + e(facts["defects"][:150]))
         lines.append(f'<a href="{e(l.url)}">Atvērt ss.com</a>')
-        if telegram.send_listing(l, "", text="\n".join(lines)):
+        if self._send(l, facts, "\n".join(lines)):
             with self.store.engine.begin() as c:
                 c.execute(update(db.listings).where(db.listings.c.ss_id == l.ss_id).values(
                     notified_at=db.now(), notified_price=l.price, matched_filter=f"vienmēr: {w.name}"))
@@ -611,7 +626,7 @@ class DealEngine:
             po = self.evaluate_partout(l, facts)
             if po is not None:
                 self.last_eval = (facts, deal, po) if deal else None
-                if po.is_good and telegram.send_listing(l, "", text=format_partout(l, facts, po)):
+                if po.is_good and self._send(l, facts, format_partout(l, facts, po)):
                     with self.store.engine.begin() as c:
                         c.execute(update(db.listings).where(db.listings.c.ss_id == l.ss_id).values(
                             deal_sent_at=db.now(), notified_at=db.now(), notified_price=l.price, matched_filter="AI pa daļām"))
@@ -624,7 +639,7 @@ class DealEngine:
                 log.info("Nav darījums: %s %.0f € -> ~%.0f € (%+.0f%%)", facts["model_key"], deal.price,
                          deal.resale, deal.margin * 100)
             return False
-        if telegram.send_listing(l, "", extra=None, text=format_deal(l, facts, deal)):
+        if self._send(l, facts, format_deal(l, facts, deal)):
             with self.store.engine.begin() as c:
                 c.execute(update(db.listings).where(db.listings.c.ss_id == l.ss_id)
                           .values(deal_sent_at=db.now(), notified_at=db.now(), notified_price=l.price, matched_filter="AI darījums"))
@@ -675,6 +690,99 @@ def age_line(store: db.Store, ss_id: str) -> Optional[str]:
     chain = " → ".join(f"{p:.0f}" for p in prices[-4:]) + " €" if len(prices) > 1 else ""
     return (f"⏳ <b>ievietots jau {days} d</b>" + (f" · {chain}" if chain else "") +
             " — neviens nav nopircis; pajautā pārdevējam, kāpēc (defekts? apraksts neatbilst?)")
+
+
+def _gpu_name(facts: Dict[str, Any], key: Optional[str] = None) -> Optional[Tuple[str, Optional[str]]]:
+    """("RTX 3060", "12") — videokarte no datora/portatīvā vai pašas kartes faktiem."""
+    from . import guide
+    raw = (key or f"{facts.get('gpu') or ''} {facts.get('model_key') or ''}").lower().replace("geforce", "")
+    m = guide.GPU_RE.search(raw)
+    if not m:
+        return None
+    mem = re.search(r"(\d{1,2})\s*gb", raw[m.end():m.end() + 12])
+    return " ".join(x for x in m.groups() if x).upper(), mem.group(1) if mem else None
+
+
+_MAC_RE = re.compile(r"\b(imac|mac mini|mac studio|mac pro)\b", re.I)
+
+
+def similar_groups(facts: Dict[str, Any], text: str = "") -> List[Tuple[str, Any]]:
+    """Grupas, pēc kurām skaita konkurentus: [(nosaukums, pārbaude(citi_fakti, teksts))], precīzākā vispirms."""
+    from . import guide
+    t = facts.get("item_type")
+    if t == "gpu":
+        me = _gpu_name(facts, facts.get("model_key"))
+        if not me:
+            return []
+
+        def same_gpu(f, _):
+            o = _gpu_name(f, f.get("model_key")) if f.get("item_type") == "gpu" else None
+            # 8GB un 12GB ir dažādas kartes; ja apjoms nav norādīts, skaitām kopā
+            return bool(o) and o[0] == me[0] and (not o[1] or not me[1] or o[1] == me[1])
+        return [(me[0] + (f" {me[1]}GB" if me[1] else ""), same_gpu)]
+    if t == "laptop":
+        out = []
+        fam = guide.laptop_family((facts.get("model_key") or "").lower())
+        if fam and not _no_model(facts):
+            out.append((fam, lambda f, _: f.get("item_type") == "laptop"
+                        and guide.laptop_family((f.get("model_key") or "").lower()) == fam))
+        cls = guide.laptop_class(facts)
+        if cls and cls["spec"][0] != "low-end":  # celeron/pentium grupa ir pārāk raiba
+            out.append((f"līdzīgi ({cls['mid']})", lambda f, _: f.get("item_type") == "laptop"
+                        and (guide.laptop_class(f) or {}).get("mid") == cls["mid"]))
+        return out
+    if t in ("desktop", "bundle"):
+        pcs = ("desktop", "bundle")
+        mac = _MAC_RE.search(facts.get("model_key") or "")
+        if mac:
+            name = re.sub(r"\s+", " ", mac.group(0).lower())
+            return [(f"apple {name}", lambda f, _: bool(re.search(rf"\b{name}\b", (f.get("model_key") or "").lower())))]
+        gpu = _gpu_name(facts)
+        if gpu:
+            return [(f"datori ar {gpu[0]}", lambda f, _: f.get("item_type") in pcs
+                     and (_gpu_name(f) or ("",))[0] == gpu[0])]
+        cpu = guide._cpu_class(str(facts.get("cpu") or facts.get("model_key") or ""))
+        if not cpu or cpu[0] == "low-end":
+            return []
+        name = f"datori ar Intel {cpu[1]}. paaudzi" if cpu[0] == "intel" else f"datori ar Ryzen {cpu[1]}000"
+
+        def same_cpu(f, _):
+            if f.get("item_type") not in pcs or _gpu_name(f):
+                return False
+            o = guide._cpu_class(str(f.get("cpu") or f.get("model_key") or ""))
+            return bool(o) and o[:2] == cpu[:2]
+        return [(name + " bez videokartes", same_cpu)]
+    key = guide.guide_key(facts, text)
+    if not key:
+        return []
+    return [(key, lambda f, tx: f.get("item_type") == t and guide.guide_key(f, tx) == key)]
+
+
+def active_line(store: db.Store, l: Listing, facts: Dict[str, Any]) -> Optional[str]:
+    """📦 Vēl pārdošanā: RTX 3060 12GB — 4 (150–210 €), šis lētākais
+    Tikai privātie, strādājošie, pašlaik aktīvie (bez šī paša sludinājuma)."""
+    groups = similar_groups(facts, l.description or "")
+    if not groups:
+        return None
+    L = db.listings
+    types = ("desktop", "bundle") if facts.get("item_type") in ("desktop", "bundle") else (facts["item_type"],)
+    with store.engine.connect() as c:
+        rows = c.execute(select(L.c.price, L.c.ai_json, L.c.description).where(
+            L.c.status == "active", L.c.is_dealer == 0, L.c.ss_id != l.ss_id, L.c.item_type.in_(types),
+            L.c.price.isnot(None), L.c.ai_json.isnot(None))).all()
+    others = [(r.price, json.loads(r.ai_json), r.description or "") for r in rows]
+    others = [o for o in others if o[1].get("condition") not in ("broken", "for_parts")]
+    parts = []
+    for name, same in groups:
+        prices = sorted(p for p, f, tx in others if same(f, tx))
+        if not prices:
+            parts.append(f"{html.escape(name[:60])} — neviena cita")
+            continue
+        rng = f"{prices[0]:.0f} €" if prices[0] == prices[-1] else f"{prices[0]:.0f}–{prices[-1]:.0f} €"
+        rank = sum(p < l.price for p in prices)
+        note = f", lētāki {rank}" if rank else ", <b>šis lētākais</b>" if l.price < prices[0] else ", tāda pati cena"
+        parts.append(f"{html.escape(name[:60])} — <b>{len(prices)}</b> ({rng}{note})")
+    return "📦 Vēl pārdošanā: " + "\n      ".join(parts)
 
 
 def guide_row(store: db.Store, facts: Dict[str, Any]):

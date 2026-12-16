@@ -9,6 +9,7 @@ from __future__ import annotations
 import html
 import json
 import logging
+import re
 from typing import Any, Callable, Dict, List, Optional
 
 import httpx
@@ -51,6 +52,11 @@ def _call(method: str, http_timeout: float = 30, with_chat: bool = True, **data)
 
 def _markup(rows: Optional[List[List[Dict[str, str]]]]) -> Dict[str, str]:
     return {"reply_markup": json.dumps({"inline_keyboard": rows})} if rows else {}
+
+
+def visible_len(text: str) -> int:
+    """Telegram 1024 zīmju limitu skaita bez HTML tagiem un saišu adresēm."""
+    return len(html.unescape(re.sub(r"<[^>]+>", "", text)))
 
 
 def listing_buttons(ss_id: Optional[str]) -> Optional[List[List[Dict[str, str]]]]:
@@ -98,7 +104,7 @@ def send_listing(l: Listing, filter_name: str, extra: Optional[str] = None,
     """Sludinājuma ziņa ar foto (ja ir) un pogām. Atgriež message_id vai None."""
     text = text or format_listing(l, filter_name, extra)
     buttons = listing_buttons(l.ss_id)
-    if l.photos and len(text) <= CAPTION_LIMIT:
+    if l.photos and visible_len(text) <= CAPTION_LIMIT:
         extra_args = {"reply_to_message_id": reply_to} if reply_to else {}
         res = _call("sendPhoto", photo=l.photos[0], caption=text, **extra_args, **_markup(buttons))
         if isinstance(res, dict) and res.get("message_id"):

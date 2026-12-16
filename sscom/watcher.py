@@ -77,6 +77,8 @@ class Watcher:
             last = getattr(self.deals, "last_eval", None) if self.deals is not None else None
             if f and last:
                 extra = dealmod.format_eval_line(*last)
+                still = self.deals.active_line(l, last[0])
+                extra += "\n" + still if still else ""
             if f and telegram.send_listing(l, f"parauga filtrs: {f.name}", extra=extra):
                 self.store.mark_notified(l.ss_id, f.name)
                 log.info("Paziņots: %s (%s)", l.url, f.name)
