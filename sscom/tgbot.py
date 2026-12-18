@@ -199,6 +199,11 @@ class TgBot:
                 self._spawn()
 
     def run(self, gen: int = 1) -> None:
+        try:  # vienreizējs uzskaites restarts (2026-12-18); marķieris neļauj atkārtot
+            from . import seed_1218
+            seed_1218.seed(self)
+        except Exception:
+            log.exception("Uzskaites restarts neizdevās")
         # Startā: ziņas, kas atnākušas restarta (deploy) laikā, apstrādājam; senākas izlaižam
         pending = telegram.get_updates(None, timeout=0)
         offset = pending[-1]["update_id"] + 1 if pending else None
