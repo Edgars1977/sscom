@@ -22,12 +22,14 @@ purchases = Table(
     Column("id", Integer, primary_key=True, autoincrement=True),
     Column("created_at", DateTime, nullable=False),
     Column("bought_at", Date, nullable=False),
-    Column("kind", String(10), nullable=False),          # kit | single
+    Column("kind", String(10), nullable=False),          # kit | single | device (1. detaļa = pati iekārta)
     Column("title", String(200), nullable=False),
     Column("total_price", Float, nullable=False),
     Column("source_url", String(300)),
     Column("ss_id", String(20)),
     Column("note", Text),
+    # "sākam no jauna": arhivētie paliek lasīšanai, bet uzskaitē, peļņā un meklēšanā neskaitās
+    Column("archived_at", DateTime),
 )
 
 purchase_items = Table(
@@ -51,14 +53,22 @@ purchase_items = Table(
 
 # Detaļas tips no nosaukuma (ja ievadīts ar roku)
 _TYPE_RES = [
+    # Edgara paša vārdi uzvar visu pārējo
+    ("laptop", r"\b(portat[iī]v\w*|klēpjdator\w*|klepjdator\w*|laptop\w*|notebook\w*|noutbuk\w*|ноутбук\w*)"),
+    ("desktop", r"\b(dators|datorkomplekt\w*|pc|stacionār\w*|stacionar\w*|sistēmbluk\w*|sistēmblok\w*|desktop|системн\w*|компьютер\w*)"),
     # vesela iekārta pirms detaļām ("MacBook Pro i9 32GB 1TB" nav disks)
     ("laptop", r"\b(macbook|thinkpad|latitude|elitebook|probook|ideapad|vivobook|zenbook|aspire|pavilion|"
-               r"inspiron|xps|legion|omen|victus|rog|tuf|nitro|predator|surface|laptop|portat[iī]v|noutbuk|ноутбук)"),
+               r"inspiron|xps|legion|omen|victus|rog|tuf|nitro|predator|surface|laptop|portat[iī]v|noutbuk|ноутбук|"
+               r"travelmate|vostro|ideacentre_x|satellite|tecra|dynabook|swift|spin|yoga|envy|spectre|"
+               r"g[flpse]\d{2}\b|katana|cyborg|n[5-7]\d{2}[a-z]{0,3}\b|[gkx]\d{3}[a-z]{1,3}\b|"
+               r"[a-z]{1,2}\d{3}[a-z]{1,3}-[a-z0-9]{3,}|hp\s?\d{3}\s?g\d|"
+               r"asus\s+(?![abhzxq]\d{2,3}m?\b)[a-z]{1,2}\d{2,3}[a-z]{1,3}\b)"),
+    ("desktop", r"\b(optiplex|thinkcentre|prodesk|elitedesk|imac|mac\s?mini|nuc\b)"),
     ("gpu", r"\b(rtx|gtx|gt\s?\d|rx\s?\d|radeon|quadro|geforce|arc\s?a\d)"),
     ("cpu", r"\b(i[3579][\s-]?\d{3,5}|ryzen|xeon|pentium|celeron|athlon|core\s?ultra|fx[\s-]?\d{4})"),
     ("ram", r"\bddr\s?[2-5]|\bram\b|operat[iī]v"),
-    ("storage", r"\b(ssd|hdd|nvme|m\.2|\d+\s?tb\b|\d{3,4}\s?gb\s?(ssd|hdd))"),
-    ("psu", r"\b(psu|barošan|блок пит|\d{3,4}\s?w\b)"),
+    ("storage", r"\b(ssd|hdd|nvme|m\.2|evo|mx500|bx500|a400|sa400|\d+\s?tb\b|\d{3,4}\s?gb\s?(ssd|hdd))"),
+    ("psu", r"\b(psu|barošan|rm\d{3}x?|cx\d{3}m?|блок пит|\d{3,4}\s?w\b)"),
     ("motherboard", r"\b(mātesplat|matesplat|motherboard|plate|[abhzxq]\d{2,3}[m]?\b)"),
     ("cooler", r"\b(dzes|cooler|aio|ventil|кулер)"),
     ("case", r"\b(korpus|case|корпус)"),
@@ -139,14 +149,14 @@ def prefill_from_listing(store: db.Store, url: str) -> Optional[Dict[str, Any]]:
 
 def add_purchase(store: db.Store, title: str, total_price: float, items: List[Dict[str, Any]],
                  bought_at: Optional[date] = None, source_url: Optional[str] = None,
-                 ss_id: Optional[str] = None, note: Optional[str] = None) -> int:
+                 ss_id: Optional[str] = None, note: Optional[str] = None, kind: Optional[str] = None) -> int:
     if not items:
         items = [{"name": title}]
     costs = allocate(total_price, [i.get("est_value") for i in items])
     with store.engine.begin() as c:
         pid = c.execute(purchases.insert().values(
             created_at=db.now(), bought_at=bought_at or date.today(),
-            kind="kit" if len(items) > 1 else "single", title=title[:200], total_price=total_price,
+            kind=kind or ("kit" if len(items) > 1 else "single"), title=title[:200], total_price=total_price,
             source_url=source_url, ss_id=ss_id, note=note)).inserted_primary_key[0]
         c.execute(purchase_items.insert(), [dict(
             purchase_id=pid, name=(i.get("name") or "?")[:200], item_type=i.get("item_type"),
@@ -184,6 +194,53 @@ def reallocate(store: db.Store, purchase_id: int) -> None:
             c.execute(purchase_items.update().where(purchase_items.c.id == iid).values(cost=cost))
 
 
+def archive_all(store: db.Store) -> int:
+    """Visus aktīvos pirkumus -> arhīvā (nekas netiek dzēsts). Atgriež skaitu."""
+    with store.engine.begin() as c:
+        return c.execute(purchases.update().where(purchases.c.archived_at.is_(None))
+                         .values(archived_at=db.now())).rowcount
+
+
+def active_items(store: db.Store, statuses=("stock", "listed")):
+    """Nepārdotās detaļas tikai no nearhivētiem pirkumiem (+ pirkuma veids un nosaukums)."""
+    I, P = purchase_items, purchases
+    with store.engine.connect() as c:
+        return c.execute(select(I, P.c.kind.label("p_kind"), P.c.title.label("p_title"))
+                         .join(P, P.c.id == I.c.purchase_id)
+                         .where(P.c.archived_at.is_(None), I.c.status.in_(statuses))
+                         .order_by(I.c.id)).all()
+
+
+def split_device_value(store: db.Store, purchase_id: int) -> None:
+    """Iekārtai ar detaļām: tirgus cena "pamatam" = visa iekārta − atsevišķi uzskaitītās detaļas.
+    (Citādi pamats dabūtu visu portatīvā cenu un RAM/SSD vēl virsū — pašizmaksa sadalītos greizi.)"""
+    with store.engine.connect() as c:
+        rows = c.execute(select(purchase_items).where(purchase_items.c.purchase_id == purchase_id)
+                         .order_by(purchase_items.c.id)).all()
+    if len(rows) < 2 or not rows[0].market_value:
+        return
+    parts = sum(r.market_value or 0 for r in rows[1:])
+    base = max(rows[0].market_value - parts, rows[0].market_value * 0.3)
+    with store.engine.begin() as c:
+        c.execute(purchase_items.update().where(purchase_items.c.id == rows[0].id).values(est_value=round(base)))
+    reallocate(store, purchase_id)
+
+
+def sell_device(store: db.Store, purchase_id: int, price: float, sold_at) -> List[Any]:
+    """Pārdota visa iekārta: pārdotas arī visas detaļas, kas vēl tajā (nav pārdotas atsevišķi).
+    Cena sadalās pēc vērtības. Atgriež [(nosaukums, cena, pašizmaksa)]."""
+    with store.engine.connect() as c:
+        rows = c.execute(select(purchase_items).where(purchase_items.c.purchase_id == purchase_id,
+                                                      purchase_items.c.status.in_(["stock", "listed"]))
+                         .order_by(purchase_items.c.id)).all()
+    shares = allocate(price, [r.est_value or r.market_value or r.cost for r in rows])
+    with store.engine.begin() as c:
+        for r, share in zip(rows, shares):
+            c.execute(purchase_items.update().where(purchase_items.c.id == r.id)
+                      .values(status="sold", sold_price=share, sold_at=sold_at))
+    return [(r.name, share, r.cost or 0) for r, share in zip(rows, shares)]
+
+
 def delete_purchase(store: db.Store, purchase_id: int) -> None:
     with store.engine.begin() as c:
         c.execute(purchase_items.delete().where(purchase_items.c.purchase_id == purchase_id))
@@ -192,7 +249,7 @@ def delete_purchase(store: db.Store, purchase_id: int) -> None:
 
 def overview(store: db.Store) -> Dict[str, Any]:
     with store.engine.connect() as c:
-        ps = c.execute(select(purchases).order_by(purchases.c.bought_at.desc(), purchases.c.id.desc())).all()
+        ps = c.execute(select(purchases).where(purchases.c.archived_at.is_(None)).order_by(purchases.c.bought_at.desc(), purchases.c.id.desc())).all()
         its = c.execute(select(purchase_items).order_by(purchase_items.c.id)).all()
     by_p: Dict[int, List] = {}
     for i in its:
@@ -225,8 +282,10 @@ def update_purchase(store: db.Store, purchase_id: int, **fields) -> None:
         with store.engine.begin() as c:
             c.execute(purchases.update().where(purchases.c.id == purchase_id).values(**values))
             n = c.execute(select(purchase_items.c.id).where(purchase_items.c.purchase_id == purchase_id)).all()
-            c.execute(purchases.update().where(purchases.c.id == purchase_id)
-                      .values(kind="kit" if len(n) > 1 else "single"))
+            k = c.execute(select(purchases.c.kind).where(purchases.c.id == purchase_id)).scalar()
+            if k != "device":
+                c.execute(purchases.update().where(purchases.c.id == purchase_id)
+                          .values(kind="kit" if len(n) > 1 else "single"))
     reallocate(store, purchase_id)
 
 

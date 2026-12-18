@@ -17,7 +17,7 @@ import re
 import threading
 import time
 from datetime import timedelta
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from sqlalchemy import BigInteger, Column, DateTime, Integer, String, Table, Text, delete, select, update
 
@@ -50,8 +50,24 @@ SS_URL = re.compile(r"https?://(?:www\.|m\.)?ss\.(?:com|lv)(/msg/[^\s?#]+\.html)
 VINTED_URL = re.compile(r"https?://(?:www\.)?vinted\.[a-z.]+/items/(\d+)(?:-([\w-]+))?", re.I)
 MINE_RE = re.compile(r"\b(mans|manējais|manejais|mana|manu|savs|savu|мой|моё|мое)\b", re.I)
 BUY_SELL_RE = re.compile(r"^\s*(nopirku|paņēmu|panemu|ieraksti pirkumu:?|pārdevu|pardevu|atdevu)\s+(.+?)\s+"
-                         r"(?:(\d{1,2})\.(\d{1,2})\.?\s+)?(?:par|pa|за)\s*(\d+(?:[.,]\d{1,2})?)\s*(?:€|eur\w*)?\s*$",
+                         r"(?:(\d{1,2})\.(\d{1,2})\.?\s+)?(?:par|pa|за)\s*(\d+(?:[.,]\d{1,2})?)\s*(?:€|eur\w*)?"
+                         r"\s*(?:[:\n]\s*(.+?))?\s*$",
                          re.I | re.S)
+# detaļas pēc cenas: "… par 80: i7-6700HQ, GTX 960M, 8GB DDR4" (vai katra jaunā rindā)
+PARTS_RE = re.compile(r"(?:\bpar|\bpa|за)\s*\d+(?:[.,]\d{1,2})?\s*(?:€|eur\w*)?\s*[:\n]\s*(.+)$", re.I | re.S)
+ARCHIVE_RE = re.compile(r"^\s*(/no_?jauna|s[āa]kam\s+(visu\s+)?no\s+jauna|arhiv[ēe]\w*\s+(visus\s+)?pirkumus)\b", re.I)
+TYPE_LV = {"laptop": "💻 portatīvais", "desktop": "🖥 stacionārais"}
+
+
+# "nopirku portatīvo/šodien/vakar Asus …" — šie vārdi nav preces nosaukums
+FILLER_RE = re.compile(r"^(?:\s*(?:portat[iī]v\w*|stacion[āa]r\w*|dator\w*|klēpjdator\w*|šodien|sodien|vakar|"
+                       r"aizvakar|pirkumu:?|vienu|jaunu|lietotu)\b)+", re.I)
+
+
+def split_parts(raw: Optional[str]) -> List[str]:
+    return [p.strip(" .-•*") for p in re.split(r"[,;\n+]", raw or "") if p.strip(" .-•*")]
+
+
 SOLD_RE = re.compile(r"\b(pārdev|pardev|atdev|продал|отдал)", re.I)
 SALE_PRICE_RE = re.compile(r"(?:\bpar|\bpa|\bза)\s*(\d+(?:[.,]\d{1,2})?)", re.I)
 FB_URL = re.compile(r"facebook\.com|fb\.com|fb\.me", re.I)
@@ -67,6 +83,9 @@ HELP = (
     "• <b>Mērķa cena</b> — „paziņo, ja NVMe 1TB zem 50 €”\n"
     "• <b>Atskaite</b> — „kā gāja šonedēļ?”\n"
     "• <b>Pirkums</b> — „nopirku Toshiba NVMe 512GB par 42,50” (var pielikt datumu)\n"
+    "• <b>Pirkums ar detaļām</b> — „nopirku portatīvo Asus N551VW par 80: i7-6700HQ, GTX 960M, 8GB DDR4, "
+    "SSD 500GB” — pašizmaksu sadalu pa detaļām; detaļas var pārdot atsevišķi\n"
+    "• <b>Sākam no jauna</b> — vecos pirkumus nolieku arhīvā (paliek lasīšanai, uzskaitē neskaitās)\n"
     "• <b>Pārdevu</b> — „pārdevu &lt;saite vai prece&gt; par 350” — rēķinu peļņu\n"
     "• <b>Mans sludinājums</b> + ss.com saite — neziņoju, nejaucu statistikā, sasaistu ar pirkumu\n"
     "• ✅ <b>Nopirku</b> / 👎 <b>Neinteresē</b> pogas zem sludinājumiem\n"
@@ -235,6 +254,14 @@ class TgBot:
         if text.startswith("/start") or text.startswith("/palidziba") or text.startswith("/help"):
             telegram.send_text(HELP)
             return
+        if ARCHIVE_RE.match(text):
+            n = len({i.purchase_id for i in inventory.active_items(self.store, ("stock", "listed", "sold"))})
+            telegram.send_text(
+                f"🗂 Nolikt arhīvā visus pašreizējos pirkumus ({n})? Tie paliks datubāzē lasīšanai, bet "
+                "uzskaitē, peļņā un pārdošanas meklēšanā vairs neskaitīsies. Pēc tam ieraksti visu no jauna.",
+                reply_to=mid, buttons=[[{"text": "✅ Jā, arhivēt", "callback_data": "arch:yes"},
+                                        {"text": "Atcelt", "callback_data": "arch:no"}]])
+            return
         reply = m.get("reply_to_message")
         if reply:
             ref = self._lookup(reply["message_id"])
@@ -337,7 +364,8 @@ class TgBot:
             when = f"{date.today().year}-{int(m.group(4)):02d}-{int(m.group(3)):02d}" if m.group(3) else None
             price = float(m.group(5).replace(",", "."))
             if m.group(1).lower().startswith(("nopirk", "paņēm", "panem", "ieraksti")):
-                return self.record_purchase(m.group(2).strip(" ,"), price, text, mid, when)
+                return self.record_purchase(m.group(2).strip(" ,"), price, text, mid, when,
+                                            parts=split_parts(m.group(6)))
             return self.record_sale(m.group(2).strip(" ,"), price, when, mid)
         if not self.deals.ai.enabled:
             telegram.send_text(HELP, reply_to=mid)
@@ -373,7 +401,9 @@ class TgBot:
                 telegram.send_text("Lai ierakstītu pirkumu, vajag preci un summu, piem. "
                                    "„nopirku Toshiba NVMe 512GB par 42,50”.", reply_to=mid)
                 return
-            return self.record_purchase(query, float(price), text, mid, it.get("date"))
+            pm = PARTS_RE.search(text)
+            return self.record_purchase(query, float(price), text, mid, it.get("date"),
+                                        parts=split_parts(pm.group(1) if pm else None))
         if intent == "record_sale":
             if not query or not price:
                 telegram.send_text("Lai ierakstītu pārdošanu, vajag preci un summu, piem. "
@@ -723,6 +753,16 @@ class TgBot:
 
     def on_button(self, cq: Dict[str, Any]) -> None:
         action, _, ss_id = (cq.get("data") or "").partition(":")
+        if action == "arch":
+            if ss_id != "yes":
+                telegram.answer_callback(cq["id"], "Atcelts")
+                return
+            n = inventory.archive_all(self.store)
+            telegram.answer_callback(cq["id"], "🗂 Arhivēts")
+            telegram.send_text(f"🗂 Arhīvā: {n} pirkumi. Uzskaite tukša — ieraksti, kas tev ir, piem.\n"
+                               "<code>nopirku portatīvo Asus N551VW par 80: i7-6700HQ, GTX 960M, 8GB DDR4, SSD 500GB</code>",
+                               reply_to=cq.get("message", {}).get("message_id"))
+            return
         L = db.listings
         with self.store.engine.connect() as c:
             r = c.execute(select(L).where(L.c.ss_id == ss_id)).first()
@@ -759,8 +799,10 @@ class TgBot:
             return
         telegram.answer_callback(cq["id"])
 
-    def record_purchase(self, name: str, price: float, text: str, mid: int, when: Optional[str] = None) -> None:
-        """Pirkums no brīva teksta (ne no paziņojuma) — piem. Vinted, FB, veikalā."""
+    def record_purchase(self, name: str, price: float, text: str, mid: int, when: Optional[str] = None,
+                        parts: Optional[List[str]] = None) -> None:
+        """Pirkums no brīva teksta (ne no paziņojuma) — piem. Vinted, FB, veikalā.
+        parts: "… par 80: i7, 8GB DDR4, SSD 500GB" -> iekārta + detaļas, pašizmaksa sadalīta pa tām."""
         from datetime import date
         try:
             bought = date.fromisoformat(when) if when else None
@@ -771,29 +813,63 @@ class TgBot:
                 bought = bought.replace(year=bought.year - 1)
         except ValueError:
             bought = None
-        t = inventory.infer_type(name)
-        pid = inventory.add_purchase(self.store, title=name[:200], total_price=price,
-                                     items=[{"name": name, "item_type": t, "guide_key": inventory.item_key(name, t)}],
-                                     note=text[:300], bought_at=bought)
+        t = inventory.infer_type(name) or (inventory.infer_type(text.split(":")[0]) if parts else None)
+        if t not in ("laptop", "desktop") and parts:
+            t = inventory.infer_type(text.split(":")[0].split("\n")[0]) or t
+        name = FILLER_RE.sub("", name).strip(" ,") or name
+        parts = list(parts or [])
+        if t == "laptop":
+            # portatīvajam CPU/GPU ir pielodēti — tās nav atsevišķi pārdodamas detaļas, tikai apraksts
+            fixed = [p for p in parts if inventory.infer_type(p) in ("cpu", "gpu")]
+            parts = [p for p in parts if p not in fixed]
+            if fixed:
+                name = f"{name} ({', '.join(fixed)})"
+        items = [{"name": name, "item_type": t, "guide_key": inventory.item_key(name, t)}]
+        for p in parts:
+            pt = inventory.infer_type(p)
+            items.append({"name": p, "item_type": pt, "guide_key": inventory.item_key(p, pt)})
+        device = len(items) > 1
+        pid = inventory.add_purchase(self.store, title=name[:200], total_price=price, items=items,
+                                     note=text[:300], bought_at=bought, kind="device" if device else None)
         try:
             inventory.appraise(self.store, pid, self.deals.ai)
+            if device:
+                inventory.split_device_value(self.store, pid)
         except Exception:
             log.exception("Pirkuma novērtēšana neizdevās")
         with self.store.engine.connect() as c:
-            it = c.execute(select(inventory.purchase_items).where(
-                inventory.purchase_items.c.purchase_id == pid)).first()
-        mv = getattr(it, "market_value", None) or getattr(it, "est_value", None)
-        telegram.send_text(
-            f"✅ Pievienots pirkumiem: <b>{html.escape(name[:80])}</b> par {price:.2f} €"
-            + (f" · tirgū ~{mv:.0f} €" if mv else "") + ".\n"
-            "Ja summa nepareiza — <b>atbildi uz šo ziņu ar summu</b>, piem. <code>40</code>.",
-            reply_to=mid, kind="purchase", ref=pid)
+            its = c.execute(select(inventory.purchase_items).where(
+                inventory.purchase_items.c.purchase_id == pid).order_by(inventory.purchase_items.c.id)).all()
+        e = html.escape
+        if not device:
+            it = its[0] if its else None
+            mv = getattr(it, "market_value", None) or getattr(it, "est_value", None)
+            telegram.send_text(
+                f"✅ Pievienots pirkumiem: <b>{e(name[:80])}</b> par {price:.2f} €"
+                + (f" ({TYPE_LV[t]})" if t in TYPE_LV else "")
+                + (f" · tirgū ~{mv:.0f} €" if mv else "") + ".\n"
+                "Ja summa nepareiza — <b>atbildi uz šo ziņu ar summu</b>, piem. <code>40</code>.",
+                reply_to=mid, kind="purchase", ref=pid)
+            return
+        kind = TYPE_LV.get(t, "❓ nezinu, portatīvais vai stacionārais — nākamreiz uzraksti vārdu "
+                              "„portatīvais” vai „stacionārais”")
+        lines = [f"✅ Pievienots: <b>{e(name[:80])}</b> par {price:.2f} € · {kind}",
+                 "Pašizmaksa sadalīta pa detaļām (pēc tirgus vērtības):"]
+        for n, it in enumerate(its):
+            label = "pamats (korpuss, plate, ekrāns…)" if n == 0 and t == "laptop" else \
+                "pamats (korpuss, plate…)" if n == 0 else e(it.name[:50])
+            if n == 0:
+                label = f"{e(it.name[:40])} — {label}"
+            mv = it.est_value if n == 0 and it.est_value else it.market_value
+            lines.append(f"  • {label}: {it.cost:.0f} €" + (f" · tirgū ~{mv:.0f} €" if mv else ""))
+        lines.append("Pārdodot visu (<code>pārdevu " + e(name[:40]) + " par …</code>) atzīmēšu arī detaļas, kas vēl "
+                     "iekšā. Detaļu var pārdot atsevišķi, piem. <code>pārdevu 8GB DDR4 par 30</code>.\n"
+                     "Ja summa nepareiza — <b>atbildi uz šo ziņu ar summu</b>.")
+        telegram.send_text("\n".join(lines), reply_to=mid, kind="purchase", ref=pid)
 
     def _find_item(self, name_words: set, guide_key: Optional[str]):
         """Kurš nepārdotais pirkums tas ir: tā pati ceļveža grupa vai ≥2 kopīgi modeļa vārdi."""
-        I = inventory.purchase_items
-        with self.store.engine.connect() as c:
-            items = c.execute(select(I).where(I.c.status.in_(["stock", "listed"]))).all()
+        items = inventory.active_items(self.store)
         def score(i) -> int:
             if guide_key and i.guide_key == guide_key:
                 return 100
@@ -851,12 +927,27 @@ class TgBot:
                 sold_at = date.today()
         except ValueError:
             sold_at = date.today()
-        inventory.update_item(self.store, item.id, status="sold", sold_price=price, sold_at=sold_at)
         with self.store.engine.connect() as c:
             bought = c.execute(select(inventory.purchases.c.bought_at).where(
                 inventory.purchases.c.id == item.purchase_id)).scalar()
-        profit = price - (item.cost or 0)
+            first = c.execute(select(inventory.purchase_items.c.id).where(
+                inventory.purchase_items.c.purchase_id == item.purchase_id)
+                .order_by(inventory.purchase_items.c.id).limit(1)).scalar()
         days = f" · {(sold_at - bought).days} d" if bought else ""
+        if getattr(item, "p_kind", None) == "device" and item.id == first:
+            # visa iekārta: pārdotas arī detaļas, kas vēl iekšā
+            rows = inventory.sell_device(self.store, item.purchase_id, price, sold_at)
+            cost = sum(c for _, _, c in rows)
+            profit = price - cost
+            inside = ", ".join(html.escape(n[:30]) for n, _, _ in rows[1:])
+            telegram.send_text(
+                (head + "\n" if head else "")
+                + f"💰 Pārdots: <b>{html.escape(item.name[:60])}</b> par {price:.0f} € "
+                f"(pašizmaksa {cost:.0f} € → <b>{profit:+.0f} €</b>, {profit / cost * 100 if cost else 0:+.0f}%{days})"
+                + (f"\nKopā ar: {inside}" if inside else ""), reply_to=mid)
+            return
+        inventory.update_item(self.store, item.id, status="sold", sold_price=price, sold_at=sold_at)
+        profit = price - (item.cost or 0)
         telegram.send_text(
             (head + "\n" if head else "")
             + f"💰 Pārdots: <b>{html.escape(item.name[:60])}</b> par {price:.0f} € "
