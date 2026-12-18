@@ -267,6 +267,17 @@ class TgBot:
             ref = self._lookup(reply["message_id"])
             if ref and ref["kind"] == "purchase" and ref["ref"] and _number(text) is not None:
                 return self.set_purchase_price(ref["ref"], _number(text), mid)
+            paid = _paid(text)
+            if ref and ref["kind"] == "purchase" and ref["ref"] and paid is not None:
+                # "šo es nopirku pa 200" kā atbilde uz pirkuma ziņu = tā paša pirkuma cena (ne jauns pirkums!)
+                return self.set_purchase_price(ref["ref"], paid, mid)
+            if ref and ref["ss_id"] and paid is not None and BOUGHT_RE.search(text):
+                # atbilde uz sludinājumu: "nopirku par 200" = šis sludinājums, par šo summu
+                return self.buy_listing(ref["ss_id"], paid, mid)
+            if ref and ref["kind"] == "purchase" and not ref["ss_id"]:
+                telegram.send_text("Nesapratu. Lai nomainītu šī pirkuma summu, atbildi ar skaitli, piem. <code>200</code>.",
+                                   reply_to=mid)
+                return
             if ref and ref["ss_id"]:
                 it = self.deals.ai.classify_intent(text, self._title(ref["ss_id"])) if self.deals.ai.enabled else None
                 if it and it["intent"] == "correction":
@@ -775,29 +786,41 @@ class TgBot:
             telegram.answer_callback(cq["id"], "👎 Atzīmēts: neinteresē")
             return
         if action == "buy":
-            draft = inventory.prefill_from_listing(self.store, r.url) if r.url.startswith("http") else None
-            items = (draft or {}).get("items") or [{"name": (r.model_key or r.title or "?")[:200],
-                                                    "item_type": r.item_type, "guide_key": r.guide_key}]
-            paid = r.price or 0
-            if r.category == "vinted":  # Vinted: cena + nodeva + piegāde
-                paid = json.loads(r.params_json or "{}").get("kopā", paid)
-            pid = inventory.add_purchase(self.store, title=(r.title or "?")[:200], total_price=paid,
-                                         items=items, source_url=r.url if r.url.startswith("http") else None,
-                                         ss_id=ss_id if r.url.startswith("http") else None)
-            with self.store.engine.begin() as c:
-                c.execute(update(L).where(L.c.ss_id == ss_id).values(feedback="bought"))
             telegram.answer_callback(cq["id"], "✅ Pievienots pirkumiem")
-            try:
-                inventory.appraise(self.store, pid, self.deals.ai)
-            except Exception:
-                log.exception("Pirkuma novērtēšana neizdevās")
-            telegram.send_text(
-                f"✅ Pievienots pirkumiem: <b>{html.escape((r.title or '')[:80])}</b> par {paid:.0f} € "
-                f"({len(items)} {'detaļa' if len(items) == 1 else 'detaļas'}, tirgus cenas novērtētas).\n"
-                "Ja samaksāji citu summu — <b>atbildi uz šo ziņu ar summu</b>, piem. <code>210</code>.",
-                reply_to=cq.get("message", {}).get("message_id"), kind="purchase", ref=pid)
-            return
+            return self.buy_listing(ss_id, None, cq.get("message", {}).get("message_id"))
         telegram.answer_callback(cq["id"])
+
+    def buy_listing(self, ss_id: str, price: Optional[float], reply_to: Optional[int]) -> None:
+        """Pirkums no sludinājuma (poga vai atbilde "nopirku par 200"). Ja jau ierakstīts — tikai nomaina cenu."""
+        L, P = db.listings, inventory.purchases
+        with self.store.engine.connect() as c:
+            r = c.execute(select(L).where(L.c.ss_id == ss_id)).first()
+            old = c.execute(select(P.c.id).where(P.c.ss_id == ss_id, P.c.archived_at.is_(None))).scalar()
+        if r is None:
+            telegram.send_text("Šo sludinājumu vairs neatrodu datubāzē.", reply_to=reply_to)
+            return
+        if old and price is not None:
+            return self.set_purchase_price(old, price, reply_to)
+        draft = inventory.prefill_from_listing(self.store, r.url) if r.url.startswith("http") else None
+        items = (draft or {}).get("items") or [{"name": (r.model_key or r.title or "?")[:200],
+                                                "item_type": r.item_type, "guide_key": r.guide_key}]
+        paid = price if price is not None else (r.price or 0)
+        if r.category == "vinted" and price is None:  # Vinted: cena + nodeva + piegāde
+            paid = json.loads(r.params_json or "{}").get("kopā", paid)
+        pid = inventory.add_purchase(self.store, title=(r.title or "?")[:200], total_price=paid,
+                                     items=items, source_url=r.url if r.url.startswith("http") else None,
+                                     ss_id=ss_id if r.url.startswith("http") else None)
+        with self.store.engine.begin() as c:
+            c.execute(update(L).where(L.c.ss_id == ss_id).values(feedback="bought"))
+        try:
+            inventory.appraise(self.store, pid, self.deals.ai)
+        except Exception:
+            log.exception("Pirkuma novērtēšana neizdevās")
+        telegram.send_text(
+            f"✅ Pievienots pirkumiem: <b>{html.escape((r.title or '')[:80])}</b> par {paid:.0f} € "
+            f"({len(items)} {'detaļa' if len(items) == 1 else 'detaļas'}, tirgus cenas novērtētas).\n"
+            "Ja samaksāji citu summu — <b>atbildi uz šo ziņu ar summu</b>, piem. <code>210</code>.",
+            reply_to=reply_to, kind="purchase", ref=pid)
 
     def record_purchase(self, name: str, price: float, text: str, mid: int, when: Optional[str] = None,
                         parts: Optional[List[str]] = None) -> None:
@@ -957,6 +980,19 @@ class TgBot:
     def set_purchase_price(self, purchase_id: int, price: float, reply_to: int) -> None:
         inventory.update_purchase(self.store, purchase_id, total_price=price)
         telegram.send_text(f"👍 Pirkuma cena nomainīta uz {price:.0f} €, pašizmaksa pārdalīta.", reply_to=reply_to)
+
+
+BOUGHT_RE = re.compile(r"\b(nopirk|paņēm|panem|samaksā|samaksa|iegādāj|купил|взял)", re.I)
+
+
+def _paid(text: str) -> Optional[float]:
+    """Summa no teikuma: "šo es nopirku pa 200", "samaksāju 185 €" (tikai, ja tajā ir viens skaitlis)."""
+    t = re.sub(r"\b\d{1,2}\.\d{1,2}\.(\d{2,4})?", " ", text or "")  # datumi 18.12.
+    nums = re.findall(r"(?<![\w.,])(\d+(?:[.,]\d{1,2})?)(?![\w.,]*\d)\s*(?:€|eur\w*|eiro)?", t, re.I)
+    if len(nums) != 1 or not (BOUGHT_RE.search(t) or re.search(r"(?:\bpar|\bpa|за)\s*\d", t, re.I)):
+        return None
+    v = float(nums[0].replace(",", "."))
+    return v if 0 < v < 20000 else None
 
 
 def _number(text: str) -> Optional[float]:
